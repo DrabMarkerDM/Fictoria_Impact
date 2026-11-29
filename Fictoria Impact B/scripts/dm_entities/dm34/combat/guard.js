@@ -407,7 +407,10 @@ export function putInBag(entity, itemStack) {
         const first = bagFirstOf(c);
         for (let i = first; i < size; i++) {
             let cur;
-            try { cur = c.getItem(i); } catch (e) { cur = undefined; }
+                        // 🔴 读不到 ≠ 空格。以前这里 `catch (e) { cur = undefined }`，等于把"读不出来"
+                        // 当成空位直接 setItem —— 正好顶掉那一格里原有的东西（满包时表现为"背包物品被清掉"）。
+                        // 读不到就跳过这一格，宁可塞到后面或返回 false 让调用方落地。
+            try { cur = c.getItem(i); } catch (e) { continue; }
             if (cur) continue;
             try {
                 c.setItem(i, itemStack);

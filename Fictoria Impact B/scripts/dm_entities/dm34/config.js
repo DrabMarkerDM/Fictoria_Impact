@@ -360,8 +360,8 @@ export const CONFIG = {
      *  diagQuota debug 打开时允许打到聊天栏的前 N 条（0 = 只进内容日志）
      *  玩家操作反馈（"取下 N 件盔甲"）不归这里管：它们在失败时才出现，关掉等于藏原因 */
     log: {
-        /** 内容日志（诊断、换甲回收、残留清理、丢失件记录）。本文件（dm34 全组）的日志开关 */
-        console: true,
+        /** 内容日志（诊断、换甲回收、残留清理、丢失件记录）。本文件（dm34 全组）的日志开关。发行版关闭 */
+        console: false,
         chat: false,
         debug: false,
         diagQuota: 0,

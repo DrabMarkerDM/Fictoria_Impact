@@ -221,6 +221,12 @@ const OWNER_DP_KEY = "ownerId";
 const KEEP_DP_KEY = "fictoria:keep_on";
 const KEEP_BORDER_DP_KEY = "fictoria:keep_border";
 
+/** 骑乘**模式**（不是"正在骑谁"）：唯一真值源是实体 tag `maid:mount_ride`，
+ *  tag 不随新实体保留，所以过球时必须单独记一笔。只恢复开关，不碰具体坐骑 ——
+ *  上马/下马仍归 `mount_ride` 组的 `behavior.find_mount` 与 UI 管（2026-11-27 定案）。 */
+const MOUNT_DP_KEY = "fictoria:mount_ride";
+const RIDE_TAG = "maid:mount_ride";
+
 // 扩展点：幻域球不认识的装备槽 / 自定义动态属性由使用方注册接管
 // （原问题：收回女仆只存 36 格，装备槽与动态属性随 remove() 消失）。
 //   capture(maid, ball) 写球属性 / read(ball) 在清属性前读进内存 / apply(maid, data) 还原
@@ -1431,6 +1437,25 @@ export function buildFilledBallFor(typeId, opt) {
         }
     }
 
+    // 战术 UI 状态（跟随 / 随机 / 巡逻 + 巡逻家坐标）：与 `captureMaid` 同一批球键，
+    // 放置端 `releaseMaid` 读同一张表还原 —— 死亡回球以前没写这几个键，
+    // 放出来就退回"跟随"（2026-11-29 用户报障）。
+    if (o.ui !== null && typeof o.ui === "object") {
+        for (const [ballKey, v] of Object.entries(o.ui)) {
+            if (v === undefined) continue;
+            try {
+                ball.setDynamicProperty(ballKey, v);
+            } catch (e) { /* 单个键写不进不影响其余 */ }
+        }
+    }
+
+    // 骑乘**模式**：只记开关，不记坐骑（tag 不随新实体保留）
+    if (o.mountRide === true) {
+        try {
+            ball.setDynamicProperty(MOUNT_DP_KEY, 1);
+        } catch (e) { /* 忽略 */ }
+    }
+
     return ball;
 }
 
@@ -1494,6 +1519,23 @@ function captureMaid(player, maid, cfg) {
                 ball.setDynamicProperty(ballKey, v);
             }
         }
+
+        // 骑乘模式：tag 不跟球走，必须单独记（判据与 UI 同一个真值源）
+        try {
+            if (maid.hasTag(RIDE_TAG)) ball.setDynamicProperty(MOUNT_DP_KEY, 1);
+        } catch (_) {}
+
+        // 跟随「物品驱动」：UI 条没动过的干员 `fictoria_ui:mode` 一直是 undefined，
+        // 靠背包里那枚指令道具 + `follow_test` 传感器跟随。这里按引擎侧信号补一个 0 进球，
+        // 放置端 `resumeState` 才会走 FOLLOW 分支把道具**补发**回来 ——
+        // 否则收放一次，那枚道具没了就再也回不到跟随（2026-11-29 用户实测）。
+        try {
+            // 引擎侧"此刻真在跟随"优先于 DP：真在随机/巡逻的干员不会有 `follow` 组，
+            // 所以这一条不会误伤它们；反过来 DP 写着 1 却挂着 follow 组的情况必须按跟随记。
+            const following = maid.hasTag("maid_follow") ||
+                !!maid.hasComponent("minecraft:behavior.follow_owner");
+            if (following) ball.setDynamicProperty("fictoria:ui_mode", 0);
+        } catch (_) {}
 
         if (maid.nameTag !== undefined && maid.nameTag !== "") {
             ball.nameTag = `§r${maid.nameTag}`;
@@ -1681,6 +1723,13 @@ function releaseMaid(event, emptyId) {
         savedKeepBorder = getDynamicPropertyWithFallback(ball, KEEP_BORDER_DP_KEY) === 1;
     } catch (_) {}
 
+    // 骑乘模式也要在 clearDynamicProperties() 之前读走
+    let savedMount = false;
+
+    try {
+        savedMount = getDynamicPropertyWithFallback(ball, MOUNT_DP_KEY) === 1;
+    } catch (_) {}
+
     let tameOk = false;
 
     // ① 驯服
@@ -1856,11 +1905,37 @@ function releaseMaid(event, emptyId) {
             }
         }
 
+        // 🔴 球里带着她的**指令道具** = 死亡时她在跟随（那枚东西只在跟随/战斗态留在她包里）。
+        //    这时绝不能让她被 DP 里的旧值（可能是 1 = 随机）带到 RANDOM 分支 ——
+        //    `resumeState` 的 RANDOM 会 `removeCommandFromInventory`，表现就是
+        //    「只丢了 command 这一件，别的全回来了」（2026-11-29 用户实测）。
+        //    以道具为准把模式钉成跟随，比任何 DP / tag 判据都硬。
+        let forceFollow = false;
+        try {
+            const want = globalThis.FICTORIA_UI_SYNC?.commandIdOf?.(typeId);
+            if (typeof want === "string" && want !== "" && bagData && Array.isArray(bagData.slots)) {
+                forceFollow = bagData.slots.some((x) => x && x.i === want);
+            }
+        } catch (_) {}
+        if (forceFollow) savedUiState["fictoria_ui:mode"] = 0;
+
         try {
             for (const [entityKey, v] of Object.entries(savedUiState)) {
                 maid.setDynamicProperty(entityKey, v);
             }
         } catch (_) {}
+
+        // 骑乘模式：tag 不会跟着新实体，按球上那一笔补回来（先写 tag 再切组，
+        // 与 UI 的 `setMountMode` + `mount_on` 顺序一致）。**只恢复开关**，
+        // 不指定坐骑 —— 找马仍由 mount_ride 组的 behavior.find_mount 自己做。
+        try {
+            if (savedMount) {
+                maid.addTag(RIDE_TAG);
+                maid.triggerEvent("mount_on");
+            }
+        } catch (e) {
+            console.warn(`[FictoriaBall] 骑乘模式恢复失败: ${e}`);
+        }
 
         // 区块常加载：按落地位置重新开一片（收回时那片已摘掉，不能指望它还在）。
         // 边界开关单独恢复，开区失败也不该把玩家的显示设置一起吞掉。

@@ -14,7 +14,7 @@ import { recordArmor, putInBag, takeOneFromBag, bagFirstOf } from "../combat/gua
 import { restoreShieldToBag } from "../combat/shield.js";
 import { storedGatherTool, restoreGatherDisplay } from "../inventory/gather_store.js";
 import { storedFarmTool, restoreFarmDisplay } from "../inventory/farm_store.js";
-import { heal, mirror, readRaw } from "../core/record_store.js";
+import { heal, mirror } from "../core/record_store.js";
 
 /** 球上的存档键（球清属性前会被 read 读走） */
 export const BALL_EQUIP_DP = "dm34:equip";
@@ -244,83 +244,31 @@ function weaponRecordOf(maid) {
     return undefined;
 }
 
-/** 死亡回球只搬「纯记录」的那几条 —— 真件从头到尾不在实体身上
- *  （主手 / 副手 / 采集工具都是替身，记录才是真相源），所以搬进球里结构上不可能重复。
+/** 组装一份「收回存档」（`{v:2, slots, props, weapon?, sit?}`）。
  *
- *  **刻意不含 `dm34:armor`**：甲的真件在引擎盔甲容器里，引擎死亡时掉不掉没有定论，
- *  收进来就可能与地上那份撞成两套。四甲与背包杂物一律留给死亡惩罚。 */
-const DEATH_RECORD_KEYS = [
-    "dm34:weapon",
-    "dm34:hoe", "dm34:hgive",
-    "dm34:gtool", "dm34:ggive", "dm34:gjob",
-    "dm34:shield",
-];
-
-/** 死亡瞬间同步快照「纯记录」。
- *  必须在一个 tick 内读完：`entityDie` 回调结束后实体随时会被移除。
+ *  🔴 **正常收回与死亡回球必须共用这一份**。2026-11-29 之前的死亡路径自己另拼一套
+ *  （`slots` 恒空、`dm34:armor` 被刻意排除），于是死亡回球放出来甲和盾都被吞掉 ——
+ *  甲被排除后 `death_drop` 又因为"球已接管"让了路，两边都不收，就是彻底消失。
+ *  一条链只要分叉成两份，迟早会漏项；所以这里只读记录、不碰容器、不碰球，两边都调它。
+ *
+ *  纯记录读取：主手 / 副手 / 四甲的真件记录才是真相源，槽里读到的可能是 replaceitem 白件。
  *  @param {import("@minecraft/server").Entity} entity
- *  @returns {{props: Object<string,string>, typeIds: string[]}} */
-export function snapshotEquipRecords(entity) {
-    // 记录有可能只活在"世界镜像"里（实体那份被读空过 / 重进世界后丢了），先按镜像补回
-    try { heal(entity, ["dm34:weapon", "dm34:hoe", "dm34:gtool"]); } catch (e) { /* 忽略 */ }
-
-    const props = {};
-    const typeIds = [];
-
-    for (const key of DEATH_RECORD_KEYS) {
-        let raw;
-        try { raw = readRaw(entity, key); } catch (e) { raw = undefined; }
-        if (typeof raw !== "string" || raw === "") continue;
-
-        props[key] = raw;
-
-        // 顺手取 typeId：地面清理要按"球里真收到了什么"来判，不能一概清
-        try {
-            const o = JSON.parse(raw);
-            const id = o && (o.id || o.i);
-            if (typeof id === "string" && id.indexOf(":") > 0) typeIds.push(id);
-        } catch (e) { /* 解析失败不影响搬运 */ }
-    }
-
-    // 采集三件套要么一起走、要么都不走。只剩 gjob 没有 gtool = 放出来她"空手挖矿"，
-    // 那份真件永远没人归还（玩家看到的就是工具被吞）。
-    if (props["dm34:gtool"] === undefined) {
-        delete props["dm34:gjob"];
-        delete props["dm34:ggive"];
-    }
-
-    return { props, typeIds: Array.from(new Set(typeIds)) };
-}
-
-/** 写球上的装备存档并回读校验（ItemStack 动态属性可能静默失败）。
- *  @returns {boolean} 回读一致与否 */
-export function writeEquipPayload(ball, payload) {
-    if (!ball || !payload) return false;
-
-    let text;
-    try { text = JSON.stringify(payload); } catch (e) { return false; }
-
-    try { ball.setDynamicProperty(BALL_EQUIP_DP, text); } catch (e) { return false; }
-
-    let back;
-    try { back = ball.getDynamicProperty(BALL_EQUIP_DP); } catch (e) { back = undefined; }
-
-    return typeof back === "string" && back.length === text.length;
-}
-
-/** 收回：把装备槽 + 自定义动态属性写进球里 */
-export function captureToBall(maid, ball) {
-    if (!isMaid(maid) || !ball) return;
-
+ *  @returns {{data: object, readable: string[]}} */
+export function buildEquipPayload(entity) {
     const data = { v: 2, slots: {}, props: {} };
-    const rec = armorRecordOf(maid);
-    const weapon = weaponRecordOf(maid);
+
+    let maid = false;
+    try { maid = isMaid(entity); } catch (e) { maid = false; }
+    if (!maid) return { data, readable: [] };   // 非女仆（dm46 等）没有这套记录
+
+    const rec = armorRecordOf(entity);
+    const weapon = weaponRecordOf(entity);
     /** 诊断：哪些槽"真的能读出来"（读不到的必须靠记录兜底） */
     const readable = [];
 
     for (const slot of SLOTS) {
         let item;
-        try { item = readSlot(maid, slot); } catch (e) { item = undefined; }
+        try { item = readSlot(entity, slot); } catch (e) { item = undefined; }
         if (item) readable.push(String(slot));
 
                 // 记录优先，读槽只作兜底。
@@ -346,18 +294,18 @@ export function captureToBall(maid, ball) {
     if (weapon) data.weapon = weapon;
 
     // 待命（坐姿）：球本身只认 `variant`，in1/in2 的差别在 mark_variant 上，必须自己存。
-    if (isSitting(maid)) data.sit = true;
+    if (isSitting(entity)) data.sit = true;
 
     // 记录有可能只活在"世界镜像"里（实体那份被读空过 / 重进世界后丢了）。
     // 抓取前先按镜像补回实体，否则球会存到一份空记录 —— 放出来就是"手上握着替身、
     // 记录却是空的"，那件真货再也还不回去。
-    try { heal(maid, ["dm34:weapon", "dm34:hoe", "dm34:gtool"]); } catch (e) { /* 忽略 */ }
+    try { heal(entity, ["dm34:weapon", "dm34:hoe", "dm34:gtool"]); } catch (e) { /* 忽略 */ }
 
     for (const key of PROP_KEYS) {
         // 军械女仆不穿甲：脏记录不往球里带（否则下次放置又会被"复检补摆"装上）
-        if (key === "dm34:armor" && !acceptsArmor(maid)) continue;
+        if (key === "dm34:armor" && !acceptsArmor(entity)) continue;
         try {
-            const v = maid.getDynamicProperty(key);
+            const v = entity.getDynamicProperty(key);
             if (v === undefined) continue;
             // `carrier: "bag"` 的槽指的是"实物已经在她背包里"的影子，背包本身会被
             // `readInventory()` 完整存档 —— 记录跟着球走只会在放置时再放一件。
@@ -379,10 +327,57 @@ export function captureToBall(maid, ball) {
         delete data.props["dm34:ggive"];
     }
 
+    return { data, readable };
+}
+
+/** 死亡瞬间同步快照 —— 与正常收回**同一份** payload。
+ *  必须在一个 tick 内读完：`entityDie` 回调结束后实体随时会被移除。
+ *  （地面清理配额由调用方按"真正上球的 payload"自己算 —— 死亡点另掉的那批不能算进去。）
+ *  @param {import("@minecraft/server").Entity} entity
+ *  @returns {object} payload（`{v:2, slots, props, weapon?, sit?}`） */
+export function snapshotEquipRecords(entity) {
+    try {
+        return buildEquipPayload(entity).data;
+    } catch (e) {
+        return { v: 2, slots: {}, props: {} };
+    }
+}
+
+/** 写球上的装备存档并回读校验（ItemStack 动态属性可能静默失败）。
+ *  @returns {boolean} 回读一致与否 */
+export function writeEquipPayload(ball, payload) {
+    if (!ball || !payload) return false;
+
+    let text;
+    try { text = JSON.stringify(payload); } catch (e) { return false; }
+
+    try { ball.setDynamicProperty(BALL_EQUIP_DP, text); } catch (e) { return false; }
+
+    let back;
+    try { back = ball.getDynamicProperty(BALL_EQUIP_DP); } catch (e) { back = undefined; }
+
+    return typeof back === "string" && back.length === text.length;
+}
+
+/** 收回：把装备槽 + 自定义动态属性写进球里 */
+export function captureToBall(maid, ball) {
+    if (!isMaid(maid) || !ball) return;
+
+    // 组装走 `buildEquipPayload` —— 与死亡回球同一份，别在这儿另拼一套
+    let built;
+    try {
+        built = buildEquipPayload(maid);
+    } catch (e) {
+        warn(`收回失败：读记录异常（${e && e.message ? e.message : e}）`);
+        return;
+    }
+
+    const data = built.data;
+
     warn(
         `收回 ${maid.typeId}：${summarize(data)} ` +
-        `读槽=[${readable.join(",") || "-"}] armor记录=[${Object.keys(rec).join(",") || "-"}] ` +
-        `weapon=${weapon ? weapon.id : "-"}`
+        `读槽=[${built.readable.join(",") || "-"}] ` +
+        `weapon=${data.weapon ? data.weapon.id : "-"}`
     );
 
     // 空手待命的女仆可能身上什么记录都没有 —— 但她"坐着"这件事也得存下来，
@@ -421,6 +416,26 @@ export function readFromBall(ball) {
     } catch (e) {
         warn(`存档读取失败: ${e && e.message ? e.message : e}`);
         return undefined;
+    }
+}
+
+/** 她背包现在还剩几个空格（从 `bagFirstOf` 起；某格读失败就跳过，宁少算不多算）。
+ *  放置时"能不能塞"必须**先数清楚再决定**，不能靠 `putInBag` 去试探 —— 它读不到某格时
+ *  会把那格当成空的直接写，正好顶掉玩家原有的东西（2026-11-29 用户实测的"背包物品被清掉"）。 */
+function freeBagSlots(entity) {
+    try {
+        const c = entity.getComponent("minecraft:inventory")?.container;
+        if (!c) return 0;
+        const size = c.size || 0;
+        let n = 0;
+        for (let i = bagFirstOf(c); i < size; i++) {
+            let cur;
+            try { cur = c.getItem(i); } catch (e) { continue; }
+            if (!cur) n++;
+        }
+        return n;
+    } catch (e) {
+        return 0;
     }
 }
 
@@ -470,10 +485,44 @@ export function applyToMaid(maid, data) {
         // 只有 dm34:shield 记录被 PROP_KEYS 带了过来。这里按记录重建**真件**塞进背包并清掉记录 ——
         // 不清记录的话，shield.js 的巡检会把"有记录没实物"当丢件，把背包这面又复制一份掉到地上。
         // 脚本摆不回副手（附魔/耐久会丢），所以玩家取出来右键重装一次，真件保真。
-    try {
-        const n = restoreShieldToBag(maid);
-        if (n) warn(`幻域球：盾牌已放回 ${maid.typeId} 的背包`);
-    } catch (e) { warn(`盾牌回背包失败: ${e && e.message ? e.message : e}`); }
+        //
+        // 🔴 背包剩余格**先数清楚**：没格就不塞，直接掉在她被放出来的位置（球落点）。
+        //    2026-11-29 用户实测：满包硬塞会把背包原有物品顶掉。
+    let bagRoom = freeBagSlots(maid);
+    const shieldRaw = (data.props && typeof data.props["dm34:shield"] === "string")
+        ? data.props["dm34:shield"] : undefined;
+
+    let shieldBack = 0;
+    if (shieldRaw && bagRoom > 0) {
+        try {
+            shieldBack = restoreShieldToBag(maid);
+            if (shieldBack) {
+                bagRoom = Math.max(0, bagRoom - 1);
+                warn(`幻域球：盾牌已放回 ${maid.typeId} 的背包`);
+            }
+        } catch (e) { warn(`盾牌回背包失败: ${e && e.message ? e.message : e}`); }
+    }
+
+        // 走到这里 = 记录没落库（DP 没写进去）或 背包没格。按 payload 里那份原文重建：
+        // 还有格就进包，没有就掉在她脚下 —— 绝不允许"记录有、实物却没落"静默吞掉。
+    if (shieldRaw && !shieldBack) {
+        try {
+            const item = deserializeItem(JSON.parse(shieldRaw));
+            if (item) {
+                let inBag = false;
+                if (bagRoom > 0) {
+                    try { inBag = putInBag(maid, item); } catch (e) { inBag = false; }
+                }
+                if (inBag) bagRoom = Math.max(0, bagRoom - 1);
+                else { try { dropItemNear(maid, item); } catch (e) { /* 忽略 */ } }
+                // 实物已经有主（背包或地上），记录与 tag 都得抹掉：留着会让 shield.js 的巡检
+                // 把"有记录没实物"当丢件，再复制一面掉地上（一件变两件）。
+                try { maid.setDynamicProperty("dm34:shield", undefined); } catch (e) { /* 忽略 */ }
+                try { maid.removeTag("dm34:has_shield"); } catch (e) { /* 忽略 */ }
+                warn(`幻域球：盾牌${inBag ? "补进背包" : "背包满，落在她脚下"}（记录未落库）`);
+            }
+        } catch (e) { warn(`盾牌补放失败: ${e && e.message ? e.message : e}`); }
+    }
 
         // 穿甲窗口已删除（开关组件组会连带撤走装备定义，甲越穿越少）。
         // 现在 on_ta 常驻：equip_item + behavior.equip_item + shareables（不写 stored_in_inventory）
@@ -529,21 +578,27 @@ export function applyToMaid(maid, data) {
             // 穿到自定义生物上并保真；要她穿甲请用甲右键（interact 的 equip_item_slot
             // 是原生通道，附魔不丢）。
             let inBag = false;
-            try { inBag = putInBag(maid, item); } catch (e) { inBag = false; }
+            if (bagRoom > 0) {
+                try { inBag = putInBag(maid, item); } catch (e) { inBag = false; }
+                if (inBag) bagRoom = Math.max(0, bagRoom - 1);
+            }
             if (inBag) {
                 bagged.push(slotName);
             } else {
+                // 背包已经满了（`bagRoom` 在盾那一轮就开始扣）→ 不硬塞，落在她被放出来的位置
                 let loose = false;
                 try { loose = dropItemNear(maid, item); } catch (e) { loose = false; }
                 if (loose) dropped.push(slotName);
                 else failed.push(`${slotName}(丢出失败)`);
             }
-                        // 记录照写并打 carrier=bag：captureToBall 不再写 data.slots，
-                        // removeAllArmor 也知道没有东西可还，不会凭空重建一件。
+                        // 记录：真进包才打 carrier=bag（下次收回不再写 data.slots，
+                        // 由 readInventory 存背包那份）；落地则清掉该槽，别留一条兑现不了的账。
             if (armorOk) {
                 try {
                     const packed = serializeItem(item);
-                    if (packed) recordArmor(maid, slotName, { ...packed, carrier: "bag" });
+                    // 🔴 只有**真的进了背包**才写 `carrier:"bag"`。掉在脚下时这件不在背包里，
+                    // 写成 bag 会让下次收回跳过这个槽（球不再带它）、guard 也以为已经收到了。
+                    if (packed) recordArmor(maid, slotName, inBag ? { ...packed, carrier: "bag" } : undefined);
                 } catch (e) { /* 忽略 */ }
             }
             return false;

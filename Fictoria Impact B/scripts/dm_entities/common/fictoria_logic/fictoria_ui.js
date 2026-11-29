@@ -88,6 +88,12 @@ const CONFIG = {
     // dm34 系靠 environment_sensor 自己切；dm3 需要它，因为坐姿期间检测组已被摘掉，
     // 光塞道具没人读，她会一直坐着不动。
     followEventByType: {
+                // dm34 系：`follow_1` = 摘 follow_test / 挂 follow 组 + 打 maid_follow tag。
+                // 以前这里没有它们（注释说"靠 environment_sensor 自己切"），但球放出来的
+                // **新实体身上常常没有 follow_test 组**（那是 `on_tame` 里挂的），道具进了背包
+                // 也没人读它 → 站着不动（2026-11-29 用户报障的最后一环）。
+        "player:dm34": "follow_1",
+        "player:dm34_1": "follow_1",
         "player:dm3": "follow",
         "player:dm12": "follow",
         "player:asuna": "follow",
@@ -984,6 +990,16 @@ function initFictoriaUI() {
     //  globalThis 桥接：供 fictoria_ball.js 在精灵球放置后恢复状态
 
     globalThis.FICTORIA_UI_SYNC = {
+        /** 这只干员的指令道具 id（球那边要用它判断"背包里带着指令道具 = 她在跟随"）。
+         *  @param {string} typeId */
+        commandIdOf(typeId) {
+            try {
+                return CONFIG.commandItemOverrides?.[typeId] ?? CONFIG.defaultCommandItem;
+            } catch (e) {
+                return undefined;
+            }
+        },
+
         resumeState(unit) {
             try {
                 if (!unit || !unit.isValid) return;
@@ -1004,13 +1020,35 @@ function initFictoriaUI() {
                 } else if (m === MODE.FOLLOW) {
                     patrolUnits.delete(unit.id);
                     unmarkPatrol(unit);
-                    addCommandToInventory(unit);
-                } else {
+                    const okAdd = addCommandToInventory(unit);
+
+                    // 🔴 道具到位后**必须显式补一次跟随事件**：球放出来的新实体不一定有
+                    // `follow_test` 组（那是 `on_tame` 里挂的），只塞道具没人读 = 站着不动。
+                    // 顺序不能反 —— 先道具、后事件；反了会被 `follow_2`（背包无指令）立刻打回待命。
+                    if (okAdd) {
+                        const followEv = CONFIG.followEventByType?.[unit.typeId];
+                        if (followEv) {
+                            try {
+                                unit.triggerEvent(followEv);
+                            } catch (_) {
+                                // 实体没有这个事件就跳过：道具在包里，有 sensor 的会自己接上
+                            }
+                        }
+                    }
+                } else if (m === MODE.RANDOM) {
+                    // 随机：不跟主人，也不该占着指令道具（与切到随机时的行为一致）
                     patrolUnits.delete(unit.id);
                     unmarkPatrol(unit);
                     removeCommandFromInventory(unit);
+                } else {
+                    // 🔴 `mode` **从没写过**（老存档 / 只靠背包里的 follow_command、maid_command 跟着走）：
+                    //    这里**绝不许动她的背包**。以前这一档也调 `removeCommandFromInventory`，
+                    //    于是收球再放出来（实体是新建的，DP 要由球写回）时会把那枚指令道具删掉，
+                    //    「物品驱动」的跟随就再也回不来 —— 表现是巡逻能恢复、跟随不能
+                    //    （2026-11-29 用户报障）。物品在，JSON 的 `follow_test` 传感器自己会接回 `follow`。
+                    patrolUnits.delete(unit.id);
+                    unmarkPatrol(unit);
                 }
-
                 uiLog(`[FictoriaUI][桥接] 状态恢复: ${unit.typeId} mode=${m}`);
             } catch (e) {
                 console.warn(`[FictoriaUI][桥接] 恢复失败: ${e}`);

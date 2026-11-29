@@ -1,7 +1,10 @@
 /**
  * ball_death_return.js — 干员死亡 → 回成一颗满球，塞进主人背包，满了掉在脚下。
- * 收背包（`fictoria:bag_data`，与活着收回同源，不经 isMaid，60 只通用）与装备记录
- * （`dm34:equip`，仅 dm34 / dm34_1 有内容）。
+ * 收背包（`fictoria:bag_data`，与活着收回同源，不经 isMaid，60 只通用）与装备
+ * （`dm34:equip`，**与正常收回同一份 payload**：四甲在 slots、记录在 props、主手真件在 weapon）。
+ * 🔴 2026-11-29：以前这里另拼一套、把 `dm34:armor` 刻意排除（"算死亡惩罚"），
+ *    但球接管后 `death_drop` 会整只让路 → 甲和盾两边都不收，直接被吞。现在只许调
+ *    `ball_sync.buildEquipPayload()`，不许再在这里拼第二个 payload。
  * 载体：同色空球（预约格子）→ 当场造一颗 → 掉在脚下。
  * 地面清理按配额删（配额 = 球里实收数量）。
  * 事件登记在 event_bus：beforeHurt / afterHurt / entityDie；BALL_DEATH(100) 先于 DEATH_DROP(200)。
@@ -29,6 +32,7 @@ import {
     registerBeforeHurtHandler,
     registerEntityDieHandler,
 } from "../../common/core/event_bus.js";
+import { bagFirstOf } from "../combat/guard.js";
 import { markBallHandled } from "../life/death_drop.js";
 
 /** 与 `fictoria_ball.js` 里的私有常量 `BAG_DP_KEY` 同值；这里单独声明只为回读校验。 */
@@ -36,6 +40,18 @@ const BAG_DP = "fictoria:bag_data";
 
 /** 地面清理阶梯（相对死亡的 tick）。引擎抛物品可能晚一两 tick，所以多扫几遍（幂等）。 */
 const SWEEP_STEPS = [2, 4, 8, 20, 40];
+
+/** 战术 UI 状态：实体键 → 球键。**必须与 `fictoria_ball.js` 的 `UI_ENTITY_TO_BALL` 逐字一致**
+ *  （那边是正常收回写的、放置时按 `UI_BALL_TO_ENTITY` 读回来）。少了这一张表，
+ *  死亡回球放出来就退回"跟随"，巡逻 / 家坐标全丢（2026-11-29 用户报障）。 */
+const UI_DP_MAP = {
+    "fictoria_ui:mode": "fictoria:ui_mode",
+    "fictoria_ui:home": "fictoria:ui_home",
+    "fictoria_ui:home_dim": "fictoria:ui_home_dim",
+};
+
+/** 骑乘**模式**的真值源（tag）；球上记作 `fictoria:mount_ride`（见 fictoria_ball）。 */
+const RIDE_TAG = "maid:mount_ride";
 
 /** 清理半径：只收她脚下这一小圈，别碰别人的掉落。 */
 const SWEEP_RADIUS = 3;
@@ -58,14 +74,22 @@ const pendingBag = new Map();
 /** 预快照存活时长（tick）。30 秒足够死亡流程走完；超时自动作废，防止误判留垃圾。 */
 const PENDING_TTL = 600;
 
-/** 抢一份背包预快照（幂等：同一只只存第一次）。
+/** 抢一份背包预快照。
+ *
+ *  🔴 **受伤后（`afterHurt`，血量已归零）那一份绝不许盖掉受伤前那一份**：
+ *  引擎在死亡流程里会先把她容器抛空，`afterHurt` 读到的经常是 0 件。
+ *  2026-11-29 我把它改成"一律用最新覆盖"，结果 `/kill` 时那份空快照盖掉了完好的，
+ *  球里背包变空、地面那批又没配额清 → 「死亡物品掉一地」。
+ *  规则：`before` 可以盖 `after`（更新更完整），`after` 只能在没有 `before` 时落账。
  *  @param {import("@minecraft/server").Entity} entity
- *  @param {string} why */
-function takeBagSnapshot(entity, why) {
+ *  @param {string} why
+ *  @param {"before"|"after"} phase */
+function takeBagSnapshot(entity, why, phase) {
     let id;
     try { id = entity.id; } catch (e) { return; }
 
-    if (pendingBag.has(id)) return;
+    const prev = pendingBag.get(id);
+    if (prev !== undefined && prev.from === "before" && phase === "after") return;
 
     let typeId;
     try { typeId = entity.typeId; } catch (e) { return; }
@@ -87,13 +111,20 @@ function takeBagSnapshot(entity, why) {
         for (const s of bagData.slots) if (s) n++;
     }
 
-    pendingBag.set(id, bagData);
+    // 同一相位里"后来的空快照"也不许盖掉非空的（容器被抛空只会在后面发生）
+    if (prev !== undefined && n === 0 && prev.n > 0) return;
+
+    pendingBag.set(id, { data: bagData, from: phase, n });
 
     if (n > 0) log(`${typeId} 背包预快照 ${n} 件（${why}）`);
 
     try {
         system.runTimeout(() => {
-            if (pendingBag.delete(id)) log(`${typeId} 预快照超时作废`);
+            const cur = pendingBag.get(id);
+            if (cur !== undefined && cur.data === bagData) {
+                pendingBag.delete(id);
+                log(`${typeId} 预快照超时作废`);
+            }
         }, PENDING_TTL);
     } catch (e) { /* 忽略 */ }
 }
@@ -361,29 +392,64 @@ function sweepGround(dim, at, quota) {
     return removed;
 }
 
-/** 球没造出来 / 存档没写上 / 球交不出去时的兜底：把记录与背包都还回死亡点。
- *  宁可多掉一次让人捡，也不能因为球这条链出问题就把东西蒸发掉。 */
-function rebuildAndDrop(props, bagData, dim, at) {
+/** 球没造出来 / 存档没写上 / 球交不出去时的兜底：把装备与背包都还回死亡点。
+ *  宁可多掉一次让人捡，也不能因为球这条链出问题就把东西蒸发掉。
+ *
+ *  参数是**整份 payload**（与正常收回同一份）：`slots` = 四甲 + 主手那件、`props` = 纯记录件。
+ *  ⚠ `dm34:armor` 的记录跳过 —— 它就是 `slots` 里那四件的影子，两边都掉就是一件变两件。 */
+function rebuildAndDrop(payload, bagData, dim, at) {
     if (!dim || !at) return 0;
 
     const src = { location: at, dimension: dim };
     let n = 0;
 
-    if (props) {
-        for (const key of Object.keys(props)) {
-            let data;
-            try { data = JSON.parse(props[key]); } catch (e) { continue; }
-            if (!data || typeof data !== "object" || typeof data.id !== "string") continue;
-            try {
-                const it = deserializeItem(data);
-                if (it && dropItemNear(src, it)) n++;
-            } catch (e) { /* 单件失败不影响其余 */ }
-        }
+    /** 同一件东西可能同时出现在 `slots`（主手那份）与 `props`（`dm34:weapon` 记录）里，
+     *  两边都掉就是凭空多一件。按 id + 名字 + 附魔 + 耐久去重（与 `death_drop` 同一套键）。 */
+    const seen = new Set();
+    const dropOnce = (data) => {
+        if (!data || typeof data !== "object" || typeof data.id !== "string") return;
+        const key = `${data.id}|${data.name || ""}|${JSON.stringify(data.ench || [])}|${data.dmg || 0}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        try {
+            const it = deserializeItem(data, true);
+            if (it && dropItemNear(src, it)) n++;
+        } catch (e) { /* 单件失败不影响其余 */ }
+    };
+
+    // ① 装备槽里的实物（四甲 / 主手）：球里存的就是这一件，原样还原
+    for (const packed of Object.values((payload && payload.slots) || {})) dropOnce(packed);
+
+    // ② 纯记录件（武器 / 锄头 / 采集工具 / 盾）
+    for (const [key, raw] of Object.entries((payload && payload.props) || {})) {
+        if (key === "dm34:armor") continue;      // {槽: 物品} 的影子记录，实物已在 ① 里
+        let data;
+        try { data = JSON.parse(raw); } catch (e) { continue; }
+        dropOnce(data);
     }
 
     try { n += spillBag(bagData, dim, at); } catch (e) { /* 忽略 */ }
 
     return n;
+}
+
+/** 地面清理配额：只认"球里真收进去的东西"。
+ *  甲只按 `slots` 计一次（`props["dm34:armor"]` 是同一件的影子记录）。 */
+function typeIdsOf(payload) {
+    const out = [];
+    const push = (o) => {
+        const id = o && typeof o === "object" ? (o.id || o.i) : undefined;
+        if (typeof id === "string" && id.indexOf(":") > 0) out.push(id);
+    };
+
+    for (const packed of Object.values((payload && payload.slots) || {})) push(packed);
+
+    for (const [key, raw] of Object.entries((payload && payload.props) || {})) {
+        if (key === "dm34:armor") continue;      // {槽: 物品}，已由 slots 计数
+        try { push(JSON.parse(raw)); } catch (e) { /* 解析失败不影响 */ }
+    }
+
+    return Array.from(new Set(out));
 }
 
 function onDie(ev) {
@@ -494,9 +560,38 @@ function onDie(ev) {
     let nameTag;
     try { nameTag = dead.nameTag; } catch (e) { nameTag = undefined; }
 
-    let snap;
+    // 战术状态：跟随 / 随机 / 巡逻 + 巡逻家坐标（放置端按同一张表写回实体）
+    const ui = {};
+    for (const [entityKey, ballKey] of Object.entries(UI_DP_MAP)) {
+        try {
+            const v = dead.getDynamicProperty(entityKey);
+            if (v !== undefined) ui[ballKey] = v;
+        } catch (e) { /* 单个键读不到不影响其余 */ }
+    }
+
+    // 骑乘模式只看 tag（与 UI / mount_follow 同一真值源），不看她当前骑在谁身上
+    let mountRide = false;
+    try { mountRide = dead.hasTag(RIDE_TAG); } catch (e) { mountRide = false; }
+
+        // 跟随：以**引擎侧她此刻真的在跟随**为准，而不是只信 DP。
+        //   · tag `maid_follow`（与 `follow` 组严格同生共死）
+        //   · 或者 `behavior.follow_owner` 组件还在（组在、tag 因 queue_command 延迟没落地）
+        // 2026-11-29 实测：DP 里是 1（随机），可她身上明明挂着 `follow` 组 —— 那种情况必须按跟随记，
+        // 否则放置端走 RANDOM 分支会把指令道具收走，人就再也不跟随（用户报障的正是这个）。
+        // 反过来，真在随机/巡逻的干员不会有 `follow` 组，DP 原值照旧。
+    let followingNow = false;
+    try { followingNow = dead.hasTag("maid_follow"); } catch (e) { followingNow = false; }
+    if (!followingNow) {
+        try { followingNow = !!dead.hasComponent("minecraft:behavior.follow_owner"); } catch (e) { /* 忽略 */ }
+    }
+    if (followingNow) ui["fictoria:ui_mode"] = 0;
+
+    // 装备：与「正常收回」**同一份**存档（`ball_sync.buildEquipPayload`）——
+    // 四甲在 `slots` 里、记录在 `props` 里、主手真件在 `weapon` 里。以前这里另拼一套，
+    // 甲被排除后 death_drop 又因"球已接管"让路，两边都不收 = 甲和盾彻底蒸发。
+    let payload;
     try {
-        snap = snapshotEquipRecords(dead);
+        payload = snapshotEquipRecords(dead);
     } catch (e) {
         release();
         log(`记录快照失败：${e}`);
@@ -508,14 +603,25 @@ function onDie(ev) {
     let bagData;
     let bagFrom = "预快照";
 
+    const countOf = (d) => (d && Array.isArray(d.slots) ? d.slots.filter((x) => x).length : 0);
+
     try {
         const pre = pendingBag.get(dead.id);
         if (pre !== undefined) {
-            bagData = pre;
+            bagData = pre.data;
+            bagFrom = `预快照(${pre.from})`;
             pendingBag.delete(dead.id);
-        } else {
-            bagFrom = "实时";
-            bagData = readInventory(dead, true);
+        }
+
+        // 预快照是空的（`/kill` 这种"容器先被抛空、事件后到"的死法）→ 再实时读一次。
+        // 引擎若在 `entityDie` 之后才抛物品，这一读就是拿到背包的唯一机会；
+        // 读到的比预快照多就换掉，绝不拿空的覆盖非空的。
+        if (countOf(bagData) === 0) {
+            const live = readInventory(dead, true);
+            if (countOf(live) > 0 || bagData === undefined) {
+                bagData = live;
+                bagFrom = "实时";
+            }
         }
     } catch (e) {
         bagData = undefined;
@@ -527,13 +633,6 @@ function onDie(ev) {
         for (const s of bagData.slots) if (s) bagCount++;
     }
 
-    const payload = { v: 2, slots: {}, props: snap.props };
-
-    // 主手真件走 data.weapon（`applyToMaid` 用的是这个键，不是 props 里那条）
-    try {
-        const raw = snap.props["dm34:weapon"];
-        if (typeof raw === "string" && raw !== "") payload.weapon = JSON.parse(raw);
-    } catch (e) { /* 忽略 */ }
 
     // 到这里才算"由球接管"，后面的 death_drop 必须让路
     try {
@@ -551,6 +650,9 @@ function onDie(ev) {
     /** 配额跨阶梯扫描共享，在下一 tick 按"实际写成功了什么"重填（可能是空的）。 */
     const quota = new Map();
 
+    /** 球里真正带走的 typeId —— 地面清理只按它删，绝不按"我以为带走了什么"删。 */
+    const quotaIds = typeIdsOf(payload);
+
     // ---------- 下一 tick：造球 → 写记录+背包 → 交给玩家 → 才清地面 ----------
     system.run(() => {
         try {
@@ -567,19 +669,23 @@ function onDie(ev) {
                 // 区块常加载 / 边界：活着时的设置跟着球走，放出后按落地位置重新开区
                 keepOn,
                 keepBorder,
+                // 战术 UI 状态 + 骑乘模式：与正常收回同一批球键，放置端统一还原
+                ui,
+                mountRide,
             });
 
             if (ball === undefined) {
                 log(`${typeId} 造球失败（球型表里查不到）`);
-                rebuildAndDrop(snap.props, bagData, dim, at);
+                rebuildAndDrop(payload, bagData, dim, at);
                 return;
             }
 
             // 装备记录
             const payloadOk = writeEquipPayload(ball, payload);
-            const hasPayload = Object.keys(snap.props).length > 0;
+            const hasPayload =
+                Object.keys(payload.props || {}).length + Object.keys(payload.slots || {}).length > 0;
             if (!payloadOk && hasPayload) {
-                log(`${typeId} 装备记录回读不一致（${Object.keys(snap.props).length} 条）`);
+                log(`${typeId} 装备存档回读不一致（${Object.keys(payload.props || {}).length} 条记录 / ${Object.keys(payload.slots || {}).length} 个槽）`);
             }
 
             // 背包：回读一次，DP 是设在 ItemStack 上的，不需要先入容器
@@ -599,7 +705,7 @@ function onDie(ev) {
 
             // 写失败的那部分按数据掉回死亡点（只掉失败的那部分，不重复掉）
             let rescued = 0;
-            if (!payloadOk && hasPayload) rescued += rebuildAndDrop(snap.props, null, dim, at);
+            if (!payloadOk && hasPayload) rescued += rebuildAndDrop(payload, null, dim, at);
             if (!bagOk && bagData !== undefined) rescued += rebuildAndDrop(null, bagData, dim, at);
             if (rescued > 0) log(`${typeId} 未上球的 ${rescued} 件已掉回死亡点`);
 
@@ -608,7 +714,7 @@ function onDie(ev) {
                 // 已掉过的部分在上面 `rescued` 处理过，这里传 null 避免双份。
                 log(`${typeId} 球既没进背包也没落地`);
                 const n = rebuildAndDrop(
-                    payloadOk ? snap.props : null,
+                    payloadOk ? payload : null,
                     bagOk ? bagData : null,
                     dim,
                     at,
@@ -619,7 +725,7 @@ function onDie(ev) {
 
             // 只有"确实进了球"的那部分才允许清地面
             const allowSweep = () => {
-                fillQuota(quota, bagOk ? bagData : undefined, payloadOk ? snap.typeIds : undefined);
+                fillQuota(quota, bagOk ? bagData : undefined, payloadOk ? quotaIds : undefined);
                 sweepAllowed = true;
             };
 
@@ -627,7 +733,8 @@ function onDie(ev) {
                 ? `槽位 ${res.slot}`
                 : `背包满，球已丢在脚下`;
             const carrier = (gate !== undefined) ? info.emptyId : `新造 ${info.filledDead}`;
-            log(`${typeId} → ${carrier}（背包 ${bagCount} 件/来源 ${bagFrom} / 记录 ${Object.keys(snap.props).length} 条，${where}）`);
+            log(`${typeId} → ${carrier}（背包 ${bagCount} 件/来源 ${bagFrom} / 记录 ${Object.keys(payload.props || {}).length} 条` +
+                ` + 装备槽 ${Object.keys(payload.slots || {}).length} 件，${where}）`);
 
             // 背包一件都没收到 = 预快照没抢到（多半是 /kill 之类不发 entityHurt 的死法），
             // 东西这会儿应该正躺在地上，玩家自己捡。
@@ -664,7 +771,8 @@ function onDie(ev) {
                 }
 
                 const needBag = bagCount > 0 && bagOk;
-                const needEquip = Object.keys(snap.props).length > 0 && payloadOk;
+                const needEquip =
+                    Object.keys(payload.props || {}).length + Object.keys(payload.slots || {}).length > 0 && payloadOk;
 
                 const probe = () => {
                     try {
@@ -708,7 +816,7 @@ function onDie(ev) {
                     const loseEquip = needEquip && (typeof got.equip !== "string" || got.equip.length === 0);
 
                     const n = rebuildAndDrop(
-                        loseEquip ? snap.props : null,
+                        loseEquip ? payload : null,
                         loseBag ? bagData : null,
                         dim,
                         at,
@@ -763,7 +871,7 @@ export function initBallDeathReturn() {
                 // 打不死就不用管；<= 0 是保守预判（免伤 / 免死会多存一份，超时自清）
                 if (hp - dmg > 0) return;
 
-                takeBagSnapshot(e, "致命伤预判");
+                takeBagSnapshot(e, "致命伤预判", "before");
             } catch (err) { /* 忽略：抢不到还有后面两道 */ }
         }, HURT_PRIORITY.BALL_DEATH);
     } catch (e) {
@@ -786,7 +894,7 @@ export function initBallDeathReturn() {
 
                 if (typeof hp === "number" && hp > 0) return;
 
-                takeBagSnapshot(e, "血量归零");
+                takeBagSnapshot(e, "血量归零", "after");
             } catch (err) { /* 忽略 */ }
         }, AFTER_HURT_PRIORITY.BALL_DEATH);
     } catch (e) {
