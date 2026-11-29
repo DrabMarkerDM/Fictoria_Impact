@@ -318,6 +318,8 @@ export class MovementRanged {
                 let activeDistSq = closestDistSq;
                 const strafeRangeSq = strafeRange * strafeRange;
 
+                // 引擎索敌兜底（🔴 单向只读：closestThreat 失效时借用引擎真锁定的目标，
+                // 绝不回写 unit.target；"在不在索敌"由 isSeekingTarget 单独判）
                 if (
                     (!activeTarget || !activeTarget.isValid || activeDistSq > strafeRangeSq) &&
                     unit.target &&

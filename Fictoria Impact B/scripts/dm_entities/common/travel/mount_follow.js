@@ -1,7 +1,23 @@
 /*
- * mount_follow.js — 骑乘：上马 / 下马 + 跟随模式下的载具驱动与朝向。
- * 分工：上马 → 引擎 `find_mount`（mount_ride 组，priority 1，半径 16），她会自己走过去跨上
- * 最近的坐骑，本模块的 `/ride` 只做兜底；战斗走位归引擎（mount_pathing + 攻击行为），近战 /
+ * mount_follow.js — 骑乘：解除骑乘 + 跟随模式下的载具驱动与朝向。
+ *
+ * 🔴 2026-11-27：本模块原来的「自动上马」（`tryMount`）已**整条删除**。它就是
+ * `ride @s start_riding @e[type=<16 格内最近一只生物载具>,c=1,r=4]` —— 在 16 格范围里
+ * 随便挑一匹空着的马 / 驴 / 猪，不看是谁的、不看有没有主人正骑着、不看玩家在不在场。
+ * 表现就是「跟随 + 骑乘模式下，玩家一骑马，她立刻骑上附近的另一匹马」；tag 一旦抖动
+ * （mount_on/off 的 queue_command 互相覆盖）就变成「上马↔下马」高频鬼畜。
+ * 上马现在**只保留玩家侧动作**：`/ride` 命令、手持有鞍交互。她不会再自己挑坐骑。
+ * JSON 的 `behavior.find_mount` 此前已删除（引擎行为，不看模式、不用走路）。
+ *
+ * 🔴 2026-11-27 第二次定论（删掉 tryMount 后仍复现）：把她放上马背的是**「下马」这个动作本身**。
+ * `scan()` 的未授权分支与 `watchUnauthorizedRide` 每 20 tick 对「没开骑乘模式却坐在载具上」的她
+ * 发 `ride @s stop_riding` + `triggerEvent("mount_off")`（`mount_off` 的 queue_command 里又有一条
+ * `ride @s stop_riding`），两条相差约 1 tick。只要这个动作存在，她就会立刻被放回附近的马背
+ * （玩家骑马时她正跟着，马就在 4 格内），于是变成高频「上马↔下马」。
+ * 把两条链**整块停掉**后用户实测「压根不骑了」，恢复即复现 ⇒ 已永久删除。
+ * 本模块从此**不再对骑乘状态做任何纠正**，只做「跟随推载具」；下马只剩玩家主动点 UI 的
+ * `dismountNow`（她确实骑着时才发正常的 stop_riding）。
+ * 战斗走位归引擎（mount_pathing + 攻击行为），近战 /
  * 远程 / 冲刺的冲量由 main.js 打在她本人身上，不再推载具；只有「跟随玩家」模式才推载具，走本
  * 模块的独立通道（直接 applyImpulse）。船 / 竹筏 / 带箱子的船不在本模块 —— 见
  * `common/travel/vehicle_follow.js`，脱困传送（太远 / 卡住 + 前方有坎）两边共用它的实现。
@@ -26,9 +42,37 @@ import { refreshMaids, getMaids, isFollowing } from "./follow_recall.js";
 
 const RIDE_TAG = "maid:mount_ride";
 
-/** 非生物载具：船 / 各种矿车 / 运输船。它们不归本模块 ——
- *  船 / 竹筏 / 带箱子的船由 `common/travel/vehicle_follow.js` 单独驱动（冲量尺度不同）。 */
-const NON_MOB_VEHICLE = ["boat", "minecart"];
+/*
+ * 🔴 2026-11-27 实测定论：**「下马」这个动作本身就是「上马」的来源**。
+ * 把 scan 的未授权分支 + watchUnauthorizedRide 全部停掉（整个模块不再发任何
+ * `ride @s stop_riding` / `mount_off`）之后，用户实测「压根不骑了」；恢复就复现。
+ * ⇒ 整条「未授权自动下马」链已**永久删除**，本模块不再对骑乘状态做任何纠正。
+ * 上马只剩玩家侧动作（`/ride`、手持有鞍交互）；关掉 UI 的骑乘仍走 dismountNow（用户主动点）。
+ */
+
+/*
+ * 骑乘模式的**唯一真值源 = `maid:mount_ride` tag**。
+ * ⚠️ 曾经的 `fictoria_ui:mount_mode` 动态属性已废弃：它一旦被写成 1 就永久留着，
+ * 而 tag 会因为 mount_on / mount_off 里的 `queue_command` 丢失 —— 两者对不上时就出现
+ * 「UI 显示未开启（读 tag）、JS 却照样把 ride 发出去（读 DP）」。
+ * 现在两个方向都由 SAPI 直接读写 tag：同步、必落地、只有一个真值源，显示与行为不可能再分叉。
+ * 老存档里残留的 `fictoria_ui:mount_mode` 值不再被任何代码读取，随它去。
+ */
+export function isMountModeOn(unit) {
+    try {
+        return !!unit.hasTag(RIDE_TAG);
+    } catch (_) {
+        return false;
+    }
+}
+
+/** 写开关：直接改 tag（同步、必落地）。组件组的挂/摘仍由 mount_on / mount_off 负责。 */
+export function setMountMode(unit, on) {
+    try {
+        if (on) unit.addTag(RIDE_TAG);
+        else unit.removeTag(RIDE_TAG);
+    } catch (_) { }
+}
 
 /**
  * 冲量尺度：与 main.js 的 `CORE_SCALE = 0.028 * 34` 对齐。
@@ -41,11 +85,6 @@ const MAX_ACCEL = 0.02;
 
 const CONFIG = {
     scanIntervalTicks: 20,
-    // 上马
-    mountSearchRadius: 16,
-    // find_mount 是主力（引擎自己寻路走过去跨上），JS 的 /ride 只做兜底。
-    // 兜底给足 10 秒：跟引擎抢「谁来上马」只会互相打断。
-    mountRetryTicks: 200,
     // 下马重试：每 4 tick 发一次，最多 12 次（约 2.4 秒）
     dismountRetryTicks: 4,
     dismountAttempts: 12,
@@ -79,17 +118,11 @@ const CONFIG = {
 
 const YAW_PER_RAD = 180 / Math.PI;
 
-/** id -> entity。只放「带骑乘 tag」的单位。 */
+/** id -> entity。只放「骑乘模式明确开着」的单位。 */
 const Tracked = new Map();
 
 /** id -> { unit, left, next }。正在等下马生效的单位。 */
 const Dismounting = new Map();
-
-/** id -> 上次尝试上马的 tick。 */
-const MountAttempt = new Map();
-
-/** id -> tick。刚下马的单位在这段时间内不许重新上马。 */
-const MountBlockedUntil = new Map();
 
 /** id -> true。当前正在被跟随驱动推的单位（阈值迟滞用）。 */
 const Driving = new Set();
@@ -156,18 +189,23 @@ function resolveOwner(unit) {
 }
 
 function scan(nowTick) {
-    // 名单抄 manager 的登记表（全干员，零查询）；只留「打过骑乘标」的那几只。
-    // 骑乘标由 JSON 的 mount_on 事件打，所以她跨上载具后才进这张表。
-    refreshMaids(nowTick ?? system.currentTick);
+    const now = nowTick ?? system.currentTick;
+
+    // 名单抄 manager 的登记表（全干员，零查询）；只留「骑乘模式明确开着」的那几只。
+    // 判据是 `maid:mount_ride` tag（与 UI 同一个真值源，见 isMountModeOn）。
+    refreshMaids(now);
 
     const seen = new Set();
 
     for (const [id, unit] of getMaids()) {
         try {
-            if (!unit?.isValid || !unit.hasTag(RIDE_TAG)) continue;
+            if (!unit?.isValid) continue;
         } catch (_) {
             continue;
         }
+
+        // 模式没开 → 直接跳过，**不许**发任何下马命令（整条未授权下马链是上马的元凶，见文件头）。
+        if (!isMountModeOn(unit)) continue;
 
         seen.add(id);
         Tracked.set(id, unit);
@@ -176,7 +214,6 @@ function scan(nowTick) {
     for (const id of [...Tracked.keys()]) {
         if (!seen.has(id)) {
             Tracked.delete(id);
-            MountAttempt.delete(id);
             Driving.delete(id);
             Drive.delete(id);
             LastFace.delete(id);
@@ -285,99 +322,6 @@ function climbBusy(id, nowTick) {
     return nowTick - rec.lastHop < (CONFIG.climbResetTicks || 60);
 }
 
-/**
- * 判断一只实体能不能当载具：
- * 有 `minecraft:rideable`、座位空着、不是船 / 矿车、不是她自己。
- */
-function isMountable(e, selfId, selfType) {
-    if (!e || !e.isValid || e.id === selfId) return false;
-
-    // 不骑同类：两只女仆互相骑会叠罗汉，也不是「载具」
-    if (e.typeId === selfType) return false;
-
-    const tid = e.typeId;
-
-    for (const bad of NON_MOB_VEHICLE) {
-        if (tid.includes(bad)) return false;
-    }
-
-    try {
-        const rideable = e.getComponent("minecraft:rideable");
-
-        if (!rideable) return false;
-
-        const riders = rideable.getRiders?.() ?? [];
-
-        return riders.length === 0;
-    } catch (_) {
-        return false;
-    }
-}
-
-/** 就近找一只可骑的生物载具。不限定物种，马 / 驴 / 猪 / 羊驼都行。 */
-function findVehicle(unit) {
-    let list;
-
-    try {
-        list = unit.dimension.getEntities({
-            location: unit.location,
-            maxDistance: CONFIG.mountSearchRadius,
-            families: ["mob"],
-        });
-    } catch (_) {
-        return undefined;
-    }
-
-    const ul = unit.location;
-    let best;
-    let bestSq = Infinity;
-
-    for (const e of list) {
-        if (!isMountable(e, unit.id, unit.typeId)) continue;
-
-        const loc = e.location;
-        const dx = loc.x - ul.x;
-        const dz = loc.z - ul.z;
-        const sq = dx * dx + dz * dz;
-
-        if (sq < bestSq) {
-            bestSq = sq;
-            best = e;
-        }
-    }
-
-    return best;
-}
-
-/*
- * 用指令让她骑上最近的生物载具。
- * 不用引擎的 `find_mount`：它会先寻路到载具边再跨上去，而那套导航和 `mount_pathing` 是配套的，
- * 这里只要「坐下」这一个动作。用 `type=<typeId>` 精确匹配：`/ride` 的选择器没法排除她自己，
- * 靠类型锁住目标最省事（同类多只时选最近的，差别不大）。
- */
-function tryMount(unit, nowTick) {
-    const blocked = MountBlockedUntil.get(unit.id) ?? -1;
-
-    if (nowTick < blocked) return;
-
-    const last = MountAttempt.get(unit.id) ?? -99999;
-
-    if (nowTick - last < CONFIG.mountRetryTicks) return;
-
-    MountAttempt.set(unit.id, nowTick);
-
-    const vehicle = findVehicle(unit);
-
-    if (!vehicle) return;
-
-    try {
-        unit.runCommand(
-            `ride @s start_riding @e[type=${vehicle.typeId},c=1,r=4]`
-        );
-        log(`[MountFollow] ${unit.typeId} → 上 ${vehicle.typeId}`);
-    } catch (_) { /* 没座位 / 距离不够 / 已被骑 → 下一轮再试 */ }
-}
-
 function sendDismount(unit) {
     try {
         unit.runCommand("ride @s stop_riding");
@@ -388,18 +332,19 @@ function sendDismount(unit) {
  * 立刻让她下马，并在之后约 2.4 秒内重试。由 UI 的「解除骑乘」调用。
  * 单发 `stop_riding` 有失败可能（载具旁边没有落点、区块刚加载等），表现为「点了解除骑乘，
  * 她还在上面」。同时 SAPI 直接摘 tag：`mount_off` 的 tag 移除走的是 queue_command，那条命令
- * 要是没跑成 tag 会留到下一轮，`tryMount` 就会把她又骑回去。
+ * 要是没跑成，模式判据就会一直读成「开着」。
  */
 export function dismountNow(unit) {
     if (!unit || !unit.isValid) return;
 
+    // 状态与投影一起关；再补一发 mount_off 摘组件组。
+    setMountMode(unit, false);
+
     try {
-        unit.removeTag(RIDE_TAG);
+        unit.triggerEvent("mount_off");
     } catch (_) { }
 
     Tracked.delete(unit.id);
-    MountAttempt.delete(unit.id);
-    MountBlockedUntil.set(unit.id, system.currentTick + 100);
 
     Dismounting.set(unit.id, {
         unit,
@@ -441,26 +386,21 @@ function pumpDismount(nowTick) {
     }
 }
 
-/** 上马：只处理「带 tag 却不在载具上」，绝不干预已在载具上的单位。 */
-function pumpMount(nowTick) {
+/*
+ * 每 tick 对账 Tracked：模式被关掉、或实体失效的立刻出表。
+ * scan 有 20 tick 周期，这中间若模式刚被关，pumpFollow 会继续推载具 —— 所以每 tick 校一次。
+ * ⚠️ 本函数不含任何「上马」动作：`tryMount` 已整条删除，她不会再自己挑坐骑。
+ */
+function pumpMount() {
     for (const [id, unit] of Tracked) {
         try {
-            if (!unit.isValid) {
+            if (!unit.isValid || !isMountModeOn(unit)) {
                 Tracked.delete(id);
-                MountAttempt.delete(id);
-                continue;
+                release(id);
             }
-
-            if (Dismounting.has(id)) continue;
-
-            const mount = ridingOn(unit);
-
-            if (mount && mount.isValid) continue;
-
-            if (isPlayerMounted(unit)) continue;
-
-            tryMount(unit, nowTick);
-        } catch (_) { }
+        } catch (_) {
+            Tracked.delete(id);
+        }
     }
 }
 
@@ -668,18 +608,21 @@ function tick() {
     const nowTick = system.currentTick;
 
     pumpDismount(nowTick);
-    pumpMount(nowTick);
+    pumpMount();
     pumpFollow(nowTick);
 }
 
+/*
+ * part：二分排查时用过的参数，现已无分支（保持签名兼容旧调用）。
+ */
 export function initMountFollow() {
     scan(system.currentTick);
 
     system.runInterval(() => scan(system.currentTick), CONFIG.scanIntervalTicks);
-    // 上/下马每 2 tick 一次都嫌密；但跟随的冲量必须每 tick —— 它是按拍累加的。
+
+    // 跟随的冲量必须每 tick —— 它是按拍累加的。
     // 这一条路径只遍历 Tracked（通常 0-3 只），空转成本可以忽略。
     system.runInterval(tick, 1);
 
-    // 启动横幅默认打开；其余骑乘日志仍归 CONFIG.debug
-    console.warn("[MountFollow] 骑乘：上/下马 + 跟随驱动（每 tick 推载具 + 朝向）已加载");
+    console.warn("[MountFollow] 骑乘已加载：跟随推载具（无自动上马、无自动下马）");
 }

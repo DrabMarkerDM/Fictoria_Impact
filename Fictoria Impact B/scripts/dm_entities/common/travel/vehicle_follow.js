@@ -26,12 +26,6 @@ import {
 const YAW_PER_RAD = 180 / Math.PI;
 
 const CONFIG = {
-    // --- 上船 ---
-    // 只有主人**正坐在船上**时才让她上船；主人在岸上时不上，
-    // 否则她会见船就爬，把停在岸边的船当坐骑。
-    boardRange: 16,
-    boardRetryTicks: 100,
-
     // --- 船驱动 ---
     startDistance: 7,
     stopDistance: 3,
@@ -62,9 +56,6 @@ const Stuck = new Map();
 /** 载具 id -> tick，传送冷却 */
 const RescueAt = new Map();
 
-/** 女仆 id -> tick，上次尝试上船 */
-const BoardAt = new Map();
-
 /** 女仆 id -> { x, z } 平滑后的驱动速度 */
 const Drive = new Map();
 
@@ -94,10 +85,14 @@ function ridingOn(unit) {
 export function vehicleKind(entity) {
     if (!entity) return undefined;
 
-    const id = entity.typeId;
+    // 🔴 必须先剥命名空间再比后缀：`"minecraft:horse".includes("raft")` 为 **true**
+    //   （"mine**craft**:" 里就含 "raft"）。之前用 includes 判定，任何 minecraft 实体都被
+    //   当成船 —— 这正是 2026-11-27「未经允许骑马」的根因：上船闸门
+    //   `vehicleKind(ownerMount) !== "boat"` 对马放行，findBoat 也把马选成目标船。
+    const id = String(entity.typeId).replace(/^minecraft:/, "");
 
-    if (id.includes("boat") || id.includes("raft")) return "boat";
-    if (id.includes("minecart")) return "minecart";
+    if (id.endsWith("boat") || id.endsWith("raft")) return "boat";
+    if (id.endsWith("minecart")) return "minecart";
 
     return undefined;
 }
@@ -350,81 +345,13 @@ function driveBoat(unit, boat, owner, nowTick) {
     }
 }
 
-/** 找最近一条有空位的船。 */
-function findBoat(unit) {
-    let list;
-
-    try {
-        list = unit.dimension.getEntities({
-            location: unit.location,
-            maxDistance: CONFIG.boardRange,
-        });
-    } catch (_) {
-        return undefined;
-    }
-
-    const ul = unit.location;
-    let best;
-    let bestSq = Infinity;
-
-    for (const e of list) {
-        if (vehicleKind(e) !== "boat") continue;
-
-        try {
-            const rideable = e.getComponent("minecraft:rideable");
-
-            if (!rideable) continue;
-
-            const riders = rideable.getRiders?.() ?? [];
-            // 船两个座位；只要还有空位就够（她只占一个）
-            if (riders.length >= 2) continue;
-        } catch (_) {
-            continue;
-        }
-
-        const loc = e.location;
-        const dx = loc.x - ul.x;
-        const dz = loc.z - ul.z;
-        const sq = dx * dx + dz * dz;
-
-        if (sq < bestSq) {
-            bestSq = sq;
-            best = e;
-        }
-    }
-
-    return best;
-}
-
 /*
- * 上船。
- * 只在她没坐在任何载具上、且主人正坐在船上时才尝试 —— 主人在岸上时她跑去爬船，看起来像
- * 「看见船就上」，不是跟随。用 `/ride` 而不是 SAPI：SAPI 没有 addRider，基岩这边让实体上船
- * 的唯一稳定入口就是这条命令。
+ * 上船不归本模块管，也**不许**在这里补 `ride … start_riding`。
+ * 原版 boat / raft 的 `minecraft:rideable` 带 `pull_in_entities`（引擎侧：靠近就把生物拽上
+ * 最近的有空位船），她走到船边自己就坐下了 —— JS 再发一遍纯属多余。
+ * 2026-11-27 实测：这段 `ride @s start_riding` + findBoat 的上船链在「玩家骑马 + 她跟随」
+ * 时会让上/下马反复闪现（鬼畜）；删掉后干净，船跟随（下面 driveBoat）完全不受影响。
  */
-function tryBoard(unit, owner, nowTick) {
-    const last = BoardAt.get(unit.id) ?? -99999;
-
-    if (nowTick - last < CONFIG.boardRetryTicks) return;
-
-    const ownerMount = ridingOn(owner);
-
-    if (!ownerMount || !ownerMount.isValid) return;
-    if (vehicleKind(ownerMount) !== "boat") return;
-
-    const boat = findBoat(unit);
-
-    if (!boat) return;
-
-    BoardAt.set(unit.id, nowTick);
-
-    try {
-        unit.runCommand(
-            `ride @s start_riding @e[type=${boat.typeId},c=1,r=6]`
-        );
-        log(`[VehicleFollow] ${unit.typeId} → 上 ${boat.typeId}`);
-    } catch (_) { /* 没位置 / 距离 / 已被占 → 下一轮 */ }
-}
 
 // ============================================================
 // 主循环
@@ -433,7 +360,6 @@ function tryBoard(unit, owner, nowTick) {
 function release(id) {
     Drive.delete(id);
     LastFace.delete(id);
-    BoardAt.delete(id);
 }
 
 function tick() {
@@ -463,16 +389,9 @@ function tick() {
             const mount = ridingOn(unit);
 
             if (!mount || !mount.isValid) {
-                // ② 没坐在载具上 → 只负责「上船」，其余交给 follow_recall 召回
+                // ② 没坐在载具上 → 本模块什么都不做：靠近船由引擎的 pull_in_entities 负责，
+                //    召回由 follow_recall 负责。这里**不许**再发 ride 命令（见文件上方说明）。
                 Drive.delete(id);
-                BoardAt.delete(id);
-
-                const owner = resolveOwner(unit);
-
-                if (!owner || !owner.isValid) continue;
-                if (owner.dimension.id !== unit.dimension.id) continue;
-
-                tryBoard(unit, owner, nowTick);
                 continue;
             }
 

@@ -949,7 +949,8 @@ export class MovementMelee {
                 targetDistSq = closestDistSq;
             }
 
-            // ④ 原版索敌兜底
+            // ④ 引擎索敌兜底（🔴 **单向只读**：只借用引擎真锁定的目标补位，绝不回写 unit.target，
+            //    也不参与"在不在索敌"的判断 —— 那是 isSeekingTarget 的事）
             if (
                 (!target || !target.isValid || targetDistSq > detectRange ** 2) &&
                 MovementMelee._isHostileTarget(unit, unit.target, unitFaction)
@@ -1162,6 +1163,13 @@ export class MovementMelee {
             let velZ = 0;
             let jumpImpulse = 0.02;
 
+            // 🔴 乘船时彻底关死冲刺通道：不管哪个分支（含以后新增的）把 dm:melee_charging 置 1，
+            //    进分派前一律清掉。配置里的 chargeSpeed 是 2.5 倍，船是刚性载具 —— 一冲就把船
+            //    推进水下，落点低于船体她就从座位上脱开（人船分离）。走位本身不受影响。
+            if (MovementMelee._isRidingBoat(unit) && unit.getDynamicProperty("dm:melee_charging") === 1) {
+                unit.setDynamicProperty("dm:melee_charging", 0);
+            }
+
             if (strategy === "aggressive") {
                 ({
                     velX,
@@ -1274,8 +1282,48 @@ export class MovementMelee {
         }
     }
 
+    /*
+     * 乘船判定：**只有船**（boat / raft，含带箱子的船与竹筏）返回 true。
+     * 马、骆驼、矿车等一律 false —— 需求写的是「有且只有乘坐船」。
+     */
+    static _isRidingBoat(unit) {
+        try {
+            const mount = unit.getComponent("minecraft:riding")?.entityRidingOn;
+
+            if (!mount || !mount.isValid) return false;
+
+            // 🔴 必须剥命名空间 + 比后缀：`"minecraft:horse".includes("raft")` 为 true
+            //   （"mine**craft**:" 含 "raft"），用 includes 会把马 / 骆驼 / 矿车全判成船。
+            const id = String(mount.typeId).replace(/^minecraft:/, "");
+
+            return id.endsWith("boat") || id.endsWith("raft");
+        } catch (_) {
+            return false;
+        }
+    }
+
         // 激进冲锋：原三维冲刺 / Teleport / AOE 不动，只在启动前与冲刺中加墙体检测。
     static _aggressive(unit, config, target, distSq, meleeRange, dirX, dirZ, baseSpeed, nowTick, jumpImpulse, isFloating = false) {
+        // 乘船时禁止近战冲刺：冲刺带 teleport + AOE，船体是刚性载具，一冲就把船连人拽离线。
+        // 这里退化成直线追击（残血后撤由调用方统一覆盖，不受影响；远程走位走 _balanced）。
+        if (MovementMelee._isRidingBoat(unit)) {
+            if (unit.getDynamicProperty("dm:melee_charging") === 1) {
+                unit.setDynamicProperty("dm:melee_charging", 0);
+            }
+
+            let dyBoat = 0;
+
+            try {
+                dyBoat = target.location.y - unit.location.y;
+            } catch (_) { }
+
+            return {
+                velX: dirX * baseSpeed,
+                velZ: dirZ * baseSpeed,
+                jumpImpulse: dyBoat > 0.8 ? 0.30 : 0.02
+            };
+        }
+
         let velX = 0;
         let velZ = 0;
 
@@ -1771,7 +1819,17 @@ export class MovementMelee {
         const lastChargeT = unit.getDynamicProperty("dm:melee_charge_tick") ?? 0;
         const chargeCooldownOk = (nowTick - lastChargeT) >= 20;
 
-        if ((retaliateActive || distanceActive) && !isCharging && chargeCooldownOk && !MovementMelee._isRealWallAhead(unit, dirX, dirZ)) {
+        // 乘船时**一律**禁止冲刺，远程反击冲刺也不例外：1.4 倍冲量会把船推进水下，
+        // 落点一旦低于船体她就从座位上脱开 —— 用户实测最严重的就是「冲刺到水下 → 人船分离」。
+        // 「远程走位」指的是 phase 侧移 / 后撤，那是下面照常执行的普通走位，不受影响。
+        const boatNoCharge = MovementMelee._isRidingBoat(unit);
+
+        // 上船前已经开始的那次普通冲刺就地取消（乘船时远程反击冲刺不清，那是允许的）
+        if (boatNoCharge && isCharging) {
+            unit.setDynamicProperty("dm:melee_charging", 0);
+        }
+
+        if ((retaliateActive || distanceActive) && !boatNoCharge && !isCharging && chargeCooldownOk && !MovementMelee._isRealWallAhead(unit, dirX, dirZ)) {
             unit.setDynamicProperty("dm:ranged_retaliate", 0);
             unit.setDynamicProperty("dm:melee_charging", 1);
             unit.setDynamicProperty("dm:melee_charge_tick", nowTick);

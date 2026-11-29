@@ -482,6 +482,12 @@ function updateOne(cfg, entity) {
         }
     }
 
+    let want = false;
+    try { want = !!cfg.shouldBlock(entity); } catch (e) { logOf(cfg, `shouldBlock 抛错：${e}`); return; }
+
+    // 脱战（没索敌）→ 冷却立即作废：删 tag 放下不进 cd，新敌人来了要能立刻举
+    if (!want && st) st.cd = 0;
+
     if (st && st.cd > 0) {
         st.cd -= cfg.pollTicks;
         if (st.cd < 0) st.cd = 0;
@@ -501,11 +507,10 @@ function updateOne(cfg, entity) {
         }
     }
 
-    let want = false;
-    try { want = !!cfg.shouldBlock(entity); } catch (e) { logOf(cfg, `shouldBlock 抛错：${e}`); return; }
-
     if (want === !!(st && st.on)) return;
     setBlocking(cfg, entity, want, want ? "trigger" : "idle");
+    // 因「没索敌」放下：冷却清零，tag 一回来立刻能重新举
+    if (!want && st) st.cd = 0;
 }
 
 // ── 注册 ────────────────────────────────────────────────────

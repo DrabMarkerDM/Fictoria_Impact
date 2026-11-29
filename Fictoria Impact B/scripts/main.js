@@ -335,9 +335,14 @@ const init = () => {
     initTorchLight();
 
     // 骑乘跟随：自带 runInterval，和动力环一起跑
+    // 🔴 2026-11-27 已定论并修复：自动上马 tryMount 已删；真正把她放上马的是「未授权自动下马」
+    //   那条链（每 20t 的 stop_riding + mount_off），已整块永久删除。详见 mount_follow.js 文件头。
     initMountFollow();
 
-    // 骑乘载具跟随 / 跟随超距召回（与 D 包同步）
+    // 船跟随：只管「她已经在船上」时的划船 + 载具脱困。
+    // 🔴 2026-11-27 定论：本模块原本自带的上船链（tryBoard → `ride @s start_riding`）是
+    //   「未经允许骑马 + 上马下马鬼畜」的元凶，已整块删除；船上的座位由引擎 pull_in_entities
+    //   自动分配，不需要 JS。分段实测：init 开 + tryBoard 关 = 干净（用户 20:40 确认）。
     initVehicleFollow();
     initFollowRecall();
 

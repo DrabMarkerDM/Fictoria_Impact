@@ -752,134 +752,6 @@ function trace(entity, target, inReach) {
         + ` 柱块=${tr ? tr.length : 0} 拉黑=${GiveUp.size} 中景=${nch}区/${ncell}块`);
 }
 
-// ---------------------------------------------------------------------------
-// 临时诊断（2026-11-12 晚，排完把这一整块 + config 里的 diag / diagEvery 删掉）
-//
-// 走位链路一共四段，任何一段断了都是"她站着不动"，光看聊天栏分不清：
-//   ① JS 扫到目标了吗（scanReach 圈内）
-//   ② 裂痕摆出来了吗（spawnEntity 成功没）
-//   ③ 引擎锁上它了吗（nearest_attackable_target 认不认 0 碰撞箱 + health 1）
-//   ④ 锁上之后真的迈步了吗（move_towards_target 有没有干活）
-// 每 diagEvery tick 报一行，四段各一项，一眼定位。预算 diagBudget 条，不会刷屏。
-// ---------------------------------------------------------------------------
-let diagBudget = 80;
-const DiagClock = new Map();     // maidId -> 上次报的 currentTick
-const DiagLastLoc = new Map();   // maidId -> 上次报的位置（算位移）
-
-function maybeDiag(entity, target, inReach) {
-    if (!CONFIG.gather.diag || diagBudget <= 0) return;
-    let now, loc;
-    try { now = system.currentTick; loc = entity.location; } catch (e) { return; }
-    const last = DiagClock.get(entity.id) ?? -99999;
-    if (now - last < (CONFIG.gather.diagEvery || 60)) return;
-    DiagClock.set(entity.id, now);
-
-    // ④ 位移：两次报之间的水平距离。站着恒为 0.00
-    const prev = DiagLastLoc.get(entity.id);
-    const moved = prev ? Math.hypot(loc.x - prev.x, loc.z - prev.z) : -1;
-    DiagLastLoc.set(entity.id, { x: loc.x, y: loc.y, z: loc.z });
-
-    // ③ 引擎锁到的目标（SAPI 的 `Entity.target`，2.7 有，只读）
-    //
-    //  🔴 上一版我把它写成了“SAPI 没有这个属性”并印 `n/a`，**那是错的**（纠正：
-    //     「2.7.0 是有 target 的，我测试过，不要信文档」）。本包自己的
-    //     `common/tactical/attackable_target_manager.js:231` 就一直在用 `entity.target`。
-    //     教训：接口存不存在，去**这个仓库里跑通的代码**里找，别信记忆、别信文档。
-    let engineTarget = "无";
-    try {
-        const t = entity.target;
-        if (t) engineTarget = t.typeId || "有";
-    } catch (e) { engineTarget = "读不到"; }
-
-    // ② 场上裂痕：24 格内几个、最近多远
-    let cracks = 0, near = -1;
-    try {
-        // 统计半径跟着中景走（48），不能再用 24：
-        // 中景 48 格选的锚点在 24~48 之间时，这里会显示 `裂痕 0`，
-        // 但那颗壳其实在场、引擎也锁着它 —— 复盘时会把"有锚点"误读成"没锚点"。
-        for (const c of entity.dimension.getEntities({
-            type: "dm34:block_crack", location: loc,
-            maxDistance: Math.max(24, CONFIG.gather.midReach || 48),
-        })) {
-            cracks++;
-            let cl;
-            try { cl = c.location; } catch (e) { continue; }
-            const d = Math.hypot(cl.x - loc.x, cl.y - loc.y, cl.z - loc.z);
-            if (near < 0 || d < near) near = d;
-        }
-    } catch (e) { /* 维度没加载 */ }
-
-    // ① 扫描结果
-    const scan = target
-        ? `(${target.x},${target.y},${target.z}) ${inReach ? "够到" : "够不到"}`
-        : "无";
-
-    const tag = entity.hasTag("dm_has_target") ? "Y" : "N";
-    // ⑥ 中景快照：`12/24区` = 窗口里 24 个子区块已扫完 12 个（还在补），
-    //    `93块` = 地图里一共 93 个命中格子；`无` = 没建（那就只剩小扫描 + move_to_block）
-    //    🔴 只要 `ready` 不是 0，`midPick` 就已经在干活了（懒读取，不等扫完）。
-    const sp = Snapshots.get(entity.id);
-    const snapInfo = !sp ? "无"
-        : `${sp.ready}/${sp.total}区 ${sp.n}块`;
-    // ⑤ 远景引导（move_to_block）此刻挂没挂。三态一眼可辨：
-    //    "开"           = 圈内没木头，正在派她去远处找
-    //    "关"           = 有合法目标，交给 ranged_attack 牵引
-    //    "关(漫游12s)"  = 圈内有木头但都不能挖（玩家建筑），让她自己溜达，已溜 12 秒
-    let guide = GuideOn.has(entity.id) ? "开" : "关";
-    const roamFrom = RoamSince.get(entity.id);
-    if (roamFrom !== undefined) {
-        guide += `(漫游${Math.round((farClock - roamFrom) / 20)}s)`;
-    }
-    // 裂痕这一栏要能区分三种"0"：
-    //   `裂痕 0`            = 没摆过 / 已经正常撤掉
-    //   `裂痕 0(退避3x)`  = 摆了但壳活不过一帧，正在按等级退避重建（病，括号是退避等级）
-    //   `裂痕 0(spawn ...)` = 实体根本生成不出来，括号里是引擎的报错（病）
-    const _rt = CrackRetry.get(entity.id);
-    const crackTag = (_rt && _rt.n > 0)
-        ? `§c(退避${_rt.n}x)`
-        : (crackErr ? `§c(${crackErr})` : "");
-    const _lm = LockMiss.get(entity.id) || 0;
-    const _lmTag = !_lm ? ""
-        : (engineTarget === "n/a" ? ` §8(n/a 兜底)` : ` §c(锁不上${_lm}轮)`);
-
-    // ⑦ **当前阶段** —— 以后"为什么不敲"一眼就能看出来，不用再靠猜：
-    //    `垫柱` 状态机在往上垫 / `柱后` 刚垫完的保护窗 / `无目标` 扫描空了 /
-    //    `够不到` 有目标但在 reach 外 / `就位` 站在方块旁边没开始敲 / `敲N%` 正在敲
-    let phase;
-    if (Pillar.has(entity.id)) phase = "垫柱";
-    else if (PillarDone.has(entity.id)) phase = "柱后";
-    else if (!target) phase = "无目标";
-    else if (!inReach) phase = "够不到";
-    else {
-        const pr = Progress.get(entity.id);
-        phase = pr ? `敲${Math.min(99, Math.round((pr.ticks / Math.max(1, pr.total)) * 100))}%` : "就位";
-    }
-    const _gu = GiveUp.size ? ` §8| §7拉黑 ${GiveUp.size}` : "";
-
-    const msg = `§b[诊断] §7扫描 ${scan} §8| §7裂痕 ${cracks}${near >= 0 ? `(${near.toFixed(1)}格)` : ""}${crackTag}`
-        + ` §8| §7引擎目标 ${engineTarget} §8| §7tag ${tag}`
-        + ` §8| §7引导 ${guide}${_lmTag}`
-        + ` §8| §7态 ${phase}${_gu}`
-        + ` §8| §7候选 ${HadCands.get(entity.id) || 0}`
-        + ` §8| §7扫距 ${CONFIG.gather.scanReach}`
-        + ` §8| §7中景 ${snapInfo}`
-        + (bulkOk === false ? "§c(逐格)" : `§8(批量命中${bulkHits})`)
-        + ` §8| §7位移 ${moved < 0 ? "首次" : moved.toFixed(2)} §8| §7y ${loc.y.toFixed(1)}`;
-
-    diagBudget--;
-    try {
-        let best, bestSq = Infinity;
-        for (const p of world.getAllPlayers()) {
-            const d = p.location;
-            const dx = d.x - loc.x, dy = d.y - loc.y, dz = d.z - loc.z;
-            const sq = dx * dx + dy * dy + dz * dz;
-            if (sq < bestSq) { bestSq = sq; best = p; }
-        }
-        if (!best) return;
-        best.sendMessage(msg + (diagBudget === 0 ? " §8（诊断结束）" : ""));
-    } catch (e) { /* 玩家下线 */ }
-}
-
 function setJob(entity, kind) {
     try { entity.setDynamicProperty(CONFIG.gather.jobProp, kind || undefined); } catch (e) { /* 忽略 */ }
 }
@@ -1013,8 +885,6 @@ export function stopGather(player, entity, opts) {
     Approach.delete(entity.id);
     ScanCache.delete(entity.id);
     snapDrop(entity);                // 中景地图 + 扫描任务一起收（任务还在跑的话先 clearJob）
-    DiagClock.delete(entity.id);     // 诊断节流表跟着收工一起清，别按 id 攒着
-    DiagLastLoc.delete(entity.id);
     // 远景引导必须跟着收工一起摘：`gather_back` / `gather_off` 事件里也写了 remove，
     // 但那条只在她**还带着采集态**时有效；先摘一遍保证不残留（残留 = 她在待命态也会跑去砍树）
     GuideOn.delete(entity.id);
@@ -1443,8 +1313,6 @@ function tickOne(entity) {
     // `move_to_block` 只会把她从柱子上拽下去（"垫上去不挖、自己走下来"就是这么来的）。
     if (PillarDone.has(entity.id)) setGuide(entity, kind, false);
 
-    // ④·诊断（临时）：把「扫到没 / 裂痕几个 / 引擎锁到没 / 位移多少」报到聊天栏
-    maybeDiag(entity, target, inReach);
     trace(entity, target, inReach);
 
     // ④' 目标在敲击半径之外 → 摆好目标锚点，剩下的交给引擎。

@@ -46,13 +46,9 @@ export const CONFIG = {
         enabled: true,
         /** 盾挂副手，由 dm34.json 的 interact 条目 equip_item_slot 交给引擎搬真件。
          *  🔴 on_ta.equippable.slots 只留整数鞍槽 0：整数槽与字符串槽混排会让整个 slots 数组被 schema 丢弃 */
-        /** 举盾的本能反应半径（格）。已锁定目标与挨过打的威胁另有判据，不受此限。
-         *  🔴 不能填 0：0 = 全维度扫描，会让她没敌人也一直举盾慢走 */
-        range: 6,
-        /** 贴脸探测节流：每几轮巡检探一次（5 tick/轮，4 轮 = 1 秒）。1 = 不节流 */
-        probeRounds: 4,
-        /** 已锁定目标算"在交战"的最大距离（格）。16 = 骷髅/掠夺者射程 */
-        lockRange: 16,
+        /** 举盾不看半径：判据只有 JSON 的索敌 tag dm_has_target（引擎锁定才加）+ 受击威胁记忆。
+         *  🔴 不要再加任何范围扫描 —— 那就是「墙后没看见的怪也举盾慢走」的来源。
+         *  原 range / probeRounds / lockRange 三项已随扫描一起删除。 */
         /** 举盾巡检间隔（tick），与女仆名单重建同频 */
         pollTicks: 5,
         /** 正面锥形：水平/垂直半角（度）。
@@ -166,9 +162,6 @@ export const CONFIG = {
          *  换目标 / 换时长不受限（正常的拆旧摆新必须立刻生效） */
         crackRetryTicks: 20,
         crackRetryMax: 100,
-        /** 临时诊断：把走位链路四段状态报到聊天栏（总条数由 gather.js 的 diagBudget 卡住） */
-        diag: false,
-        diagEvery: 60,
         /** 一块要敲多久（tick），HARDNESS 查不到时用它 */
         defaultTicks: 10,
         /** 原木基准 tick（铁斧、硬度 2.0）；树种太多不逐条列 */

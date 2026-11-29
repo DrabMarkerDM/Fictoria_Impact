@@ -14,7 +14,7 @@ import {
     DATA_DRIVEN_PRIORITY,
     ENTITY_HIT_PRIORITY
 } from "../core/event_bus.js";
-import { dismountNow } from "../travel/mount_follow.js";
+import { dismountNow, isMountModeOn, setMountMode } from "../travel/mount_follow.js";
 // 友方名单唯一来源 = manager 配置表（见 attackable_target_manager.js 里的 setFriendlyTypes）。
 // 本文件不再自己 getEntities，也不再从幻域球的收纳表推断"谁算友方"。
 import { FEATURE_TYPES, forEachUnitOfTypes, isFriendlyTypeId } from "../core/maid_registry.js";
@@ -141,14 +141,13 @@ const DP = {
     home: "fictoria_ui:home",
     dim: "fictoria_ui:home_dim",
     mode: "fictoria_ui:mode",
+    // ⚠️ `fictoria_ui:mount_mode` 已废弃，禁止再读写：
+    // 写进 1 就永久留着，而 tag 会因 queue_command 丢失 → 「UI 显示关、JS 照样发 ride」。
+    // 骑乘开关的唯一真值源是 tag `maid:mount_ride`，判据走 mount_follow.isMountModeOn。
 };
 
 // 巡逻 tag，用于重进存档后恢复
 const PATROL_TAG = "fictoria_patrol";
-
-// 骑乘 tag：和「跟随 / 随机 / 巡逻」是**不同维度**，三者不互斥，可并存。
-// 只由 mount_on / mount_off 两个实体事件写入，UI 只读不写。
-const RIDE_TAG = "maid:mount_ride";
 
 // 字符串工具
 function trimString(value) {
@@ -374,11 +373,14 @@ function initFictoriaUI() {
                     ensurePatrol(unit);
                 }
 
-                // tag 是持久的，mount_ride 组件组不持久：重进世界后
-                // tag 还在、组没了 → UI 显示「骑乘中」却根本不找马。
+                // DP 是持久的，mount_ride 组件组不持久：重进世界后
+                // 状态还在、组没了 → 显示「骑乘中」却根本不找马。
                 // 这里补一次 mount_on（重复 add 同一组无副作用）。
                 if (isRidingMount(unit)) {
                     try {
+                        // 权威状态是 DP；tag 与组件组一并补回。
+                        // 不能只补 mount_on：它的 tag add 走 queue_command，会再次脱节。
+                        setMountMode(unit, true);
                         unit.triggerEvent("mount_on");
                     } catch (_) {}
                 }
@@ -592,11 +594,9 @@ function initFictoriaUI() {
 
     function isRidingMount(unit) {
         if (!unit || !unit.isValid) return false;
-        try {
-            return unit.hasTag(RIDE_TAG);
-        } catch (_) {
-            return false;
-        }
+        // 真值源只有一个：tag。写也是写它（setMountMode → addTag/removeTag，同步落地），
+        // 所以面板显示和 JS 上马判据永远一致。
+        return isMountModeOn(unit);
     }
 
     function toggleRide(player, unit) {
@@ -608,6 +608,8 @@ function initFictoriaUI() {
         const on = isRidingMount(unit);
 
         try {
+            // 先落权威状态（原子、必成功），再切组件组。
+            setMountMode(unit, !on);
             unit.triggerEvent(on ? "mount_off" : "mount_on");
         } catch (e) {
             player.sendMessage(t("fictoria.ui.ride.fail_event", e.message));
@@ -624,8 +626,8 @@ function initFictoriaUI() {
             player.sendMessage(t("fictoria.ui.ride.on"));
         }
 
-        //  tag 由 mount_on 的 queue_command 写入，下一 tick 才落地，
-        //  所以要等几 tick 再重开，否则菜单读到的还是旧状态。
+        //  tag 现在由 setMountMode 直接写，当帧就生效；这里留 3 tick 只是让动作/音效落地后
+        //  再重开菜单，避免连点两次时第二次读到中间态。
         system.runTimeout(() => {
             try {
                 if (player && player.isValid && unit && unit.isValid) {

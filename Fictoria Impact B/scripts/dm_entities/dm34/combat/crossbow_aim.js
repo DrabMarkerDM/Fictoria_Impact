@@ -1,8 +1,8 @@
 /**
  * crossbow_aim.js — 弩形态举弩/放下（实体属性 `dm34:aim` 驱动 RP 控制器）+ 多重射击补箭。
  *
- * 目标判定只读 attackable_target_manager 的目标传感器（已过 isValid）；
- * 不自己读 entity.target —— 目标死亡后它可能留一个失效句柄，会让女仆一直举着弩。
+ * 目标判定只读 JSON 的索敌 tag dm_has_target（on_target_acquired 加 / on_target_escape 摘），
+ * 和盾牌同一个判据；不自己读 entity.target（本版本读不到），也不做半径扫描（那会「墙后虚空举弩」）。
  * 形态自己判（variant == 3）：弓 / 剑形态同样有目标，不该进举弩与射箭那条链。
  *
  * 动作：弩形态有目标 → 举；射出（见箭生成）→ 放下 DOWN_TICKS；失去目标满 6 秒 → 放下。
@@ -12,7 +12,7 @@
 import { system } from "@minecraft/server";
 import { forEachMaid } from "../../common/core/maid_registry.js";
 import { variantOf } from "../core/maid_state.js";
-import { hasTrackedTarget } from "../../common/tactical/attackable_target_manager.js";
+import { factionOf, hasTargetTag } from "../../common/core/camp_faction.js";
 import { registerEntitySpawnHandler, SPAWN_PRIORITY } from "../../common/core/event_bus.js";
 import { storedWeapon } from "../inventory/weapon_store.js";
 
@@ -23,9 +23,6 @@ const CROSSBOW_VARIANT = 3;
 
 /** 射出后保持放下的 tick 数；配合 5 tick 轮询，实际可见 0.25~0.5s */
 const DOWN_TICKS = 6;
-
-/** 失去目标后继续举着的 tick 数（≈6s）：脱战瞬间不抖，怪死了才放下 */
-const HOLD_AFTER_LOSS_TICKS = 120;
 
 /**
  * 轮询间隔：与目标传感器的更新节拍（每单位 5 tick 解算一次）对齐，
@@ -59,8 +56,6 @@ const MultishotAt = new Map();
 
 /** maidId → 放下到哪个 tick（射出后） */
 const DownUntil = new Map();
-/** maidId → 最后一次确认有目标的 tick */
-const LastSeen = new Map();
 
 /**
  * 当前「弩形态且交战中」的女仆 id（每轮轮询重建）。
@@ -170,33 +165,24 @@ function tickAim() {
         const id = maid.id;
         LiveIds.add(id);
 
-        const hasTarget = hasTrackedTarget(id);
-        if (hasTarget) LastSeen.set(id, tick);
-
-        const seen = LastSeen.get(id);
+        // 只认 dm_has_target：tag 一没就放下，没有脱战宽限（去抖由 JSON 的 1.5s 负责）
+        const hasTarget = hasTargetTag(maid, factionOf(maid));
         const downActive = tick < (DownUntil.get(id) || 0);
-        // 脱战宽限：怪刚死、目标刚丢时继续举着，满 6 秒才放
-        const graceActive = !hasTarget && seen !== undefined && tick - seen <= HOLD_AFTER_LOSS_TICKS;
 
         let aim;
         if (downActive) {
             aim = false;
-            // 射出后目标已不在（多半是这一箭打死了）：宽限到此为止，
-            // 否则放下 0.3s 后会再举起来，看起来像多举了一次
-            if (!hasTarget) LastSeen.delete(id);
-        } else if (hasTarget || graceActive) {
-            // 有目标才读 variant：平时（没目标、没宽限）不必多一次 getComponent
+        } else if (hasTarget) {
+            // 有目标才读 variant：平时不必多一次 getProperty
             if (variantOf(maid) === CROSSBOW_VARIANT) {
                 aim = true;
-                if (hasTarget) ArmedIds.add(id);
+                ArmedIds.add(id);
             } else {
                 aim = false;
-                LastSeen.delete(id);
                 DownUntil.delete(id);
             }
         } else {
             aim = false;
-            if (seen !== undefined) LastSeen.delete(id);
         }
 
         try {
@@ -207,7 +193,6 @@ function tickAim() {
     });
 
     // 收球 / 死亡 / 卸载：清掉不在册的残留，避免下次放出时带着旧计时
-    for (const id of LastSeen.keys()) if (!LiveIds.has(id)) LastSeen.delete(id);
     for (const id of DownUntil.keys()) if (!LiveIds.has(id)) DownUntil.delete(id);
     for (const id of MultishotAt.keys()) if (!LiveIds.has(id)) MultishotAt.delete(id);
 }

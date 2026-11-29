@@ -39,11 +39,6 @@
           "range": [ 0.0, 1.0 ],
           "default": 1.0,
           "client_sync": true
-        },
-        "dm:target_sensor": {
-          "type": "enum",
-          "values": [ "def", "on", "off" ],
-          "default": "on"
         }
       },
       "scripts": {
@@ -6106,16 +6101,6 @@
           }
         }
       },
-      "shield_grace": {
-        "minecraft:timer": {
-          "looping": false,
-          "randomInterval": false,
-          "time": 12.0,
-          "time_down_event": {
-            "event": "shield_grace_end"
-          }
-        }
-      },
       "dm_walk_mine": {
         "minecraft:follow_range": {
           "value": 100
@@ -8450,14 +8435,12 @@
       "attack": {
         "remove": {
           "component_groups": [
-            "attack_reset",
-            "shield_grace"
+            "attack_reset"
           ]
         },
         "queue_command": {
           "command": [
-            "tag @s add dm_has_target",
-            "tag @s add dm_shield_hold"
+            "tag @s add dm_has_target"
           ]
         }
       },
@@ -8468,27 +8451,10 @@
           ]
         }
       },
-      "shield_grace_end": {
-        "remove": {
-          "component_groups": [
-            "shield_grace"
-          ]
-        },
-        "queue_command": {
-          "command": [
-            "tag @s remove dm_shield_hold"
-          ]
-        }
-      },
       "attack_reset": {
         "remove": {
           "component_groups": [
             "attack_reset"
-          ]
-        },
-        "add": {
-          "component_groups": [
-            "shield_grace"
           ]
         },
         "queue_command": {

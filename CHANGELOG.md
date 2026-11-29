@@ -47,3 +47,27 @@
 - **Form on recall** — the death ball used to write variant 0, so a maid who died holding a sword came back idle with her weapon record still live and handed the real sword over on the first right-click. Her form now survives.
 - **Name on the ball** — the death ball never set an item name. It now takes `§r` + her custom name, same as a manual recall.
 - **Full inventory** — the ball used to spawn inside your body and lose its data, dumping the whole kit back at the death spot. It now lands clear of you, its payload is re-verified before anything is swept, and the ground copy is kept if that check fails.
+
+## [0.3.5.1] — 2026-08-08
+
+The first performance pass. Everything here removes work that was being done many times over, not work that was necessary.
+
+### Performance
+
+- **One drive per unit per tick.** `main.js` called `dimension.getEntities({ types })` once for each of the 34 entries in its type list. `types` is not a valid option — it is `type` — so every call returned the whole dimension, and the same companion was pushed roughly 34 times per tick with 34 stacked impulses. The loop now walks `ActiveMovers` instead: each unit is driven once, `LEGACY_IMPULSE_MULTIPLIER = 34` keeps the old impulse strength so speed feels unchanged, and entries leave the set when velocity reaches zero, the entity dies, she mounts something, or she has not been refreshed for 12 ticks.
+- **One enemy snapshot per dimension.** Companions no longer each run their own `getEntities` to look for monsters. The manager builds a 96-block snapshot anchored on players (24-block buckets, at most 24 anchors) and the support system reads that same snapshot rather than querying a second time.
+- **Phased tactical clock.** Clocks run a 20-tick cycle in 4 phases of 5 ticks, and each entry caches its entity reference, so the scheduler stops calling `world.getEntity` on every step.
+- **No JSON in the hot path.** Melee HP sampling moved from DynamicProperty plus `JSON.parse` / `JSON.stringify` to an in-memory map. Family and type lists are compiled into `Set`s once at load instead of scanned per call. Support pressure is staggered by storing "next allowed tick" rather than an offset, and the aggro lock gained a reverse index (follower → `Set<monster>`) so releasing a lock no longer walks the whole table.
+- **Light cleanup** compares squared distance (no `Math.sqrt`), deduplicates clears inside the same tick, and no longer allocates a temporary array every pass.
+
+### Fixed
+
+- The panel showed `Unknown` after switching a companion without a Maid Command item to Follow.
+- Boss melee AOE delivered through a projectile is credited to the real caster, so it no longer pollutes threat scoring.
+- Clock caches are dropped on world reload instead of leaking from the previous session; per-unit caches and `patrolUnits` are cleared when the entity is removed.
+- `unit.isRemoved` → `unit.isValid` in the UI gating path, so a removed unit can no longer pass the check.
+
+### Changed
+
+- Damage multipliers and base stats nudged on several companions (dm24, dm25, dm33, dm60 and others) — the loops were rewritten in the same pass, so the numbers were rebalanced with them.
+- High-frequency diagnostic logs now sit behind one switch per module instead of printing by default.

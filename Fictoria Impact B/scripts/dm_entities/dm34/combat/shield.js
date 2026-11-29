@@ -14,7 +14,7 @@ import { system, world } from "@minecraft/server";
 import { CONFIG } from "../config.js";
 import { t } from "../../common/core/i18n.js";
 import { clearSlot, cmdHasItem, deserializeItem, dropItemNear } from "../core/slot_io.js";
-import { factionOf, enemyFilterOf, isHostile } from "../../common/core/camp_faction.js";
+import { factionOf, hasTargetTag, isHostile } from "../../common/core/camp_faction.js";
 import { HURT_PRIORITY, REMOVE_PRIORITY } from "../../common/core/event_bus.js";
 import { forEachMaid } from "../../common/core/maid_registry.js";
 import { resolveState } from "../core/maid_state.js";
@@ -388,163 +388,38 @@ function isIdleState(entity) {
     }
 }
 
-/** 全维度敌人名单缓存（只在 range <= 0 的「不限距离」模式用）。
- *  一次 getEntities 供所有女仆共用，否则 N 只女仆每 5 tick 各扫一遍整个维度。
- *  TTL 10t（两轮巡检）；只缓存实体引用，命中时仍逐个 isValid。
- *  键带家族名：以后别的阵营来查也不会互相顶掉缓存。 */
-const foeCache = new Map();
-const FOE_CACHE_TTL = 10;
-
-function foeList(dimension, filter) {
-    const now = system.currentTick;
-    const key = `${dimension.id}|${filter.families ? filter.families.join(",") : ""}`;
-    const c = foeCache.get(key);
-    if (c && now - c.tick < FOE_CACHE_TTL) return c.list;
-
-    let list = [];
-    try { list = dimension.getEntities(filter); } catch (e) { list = []; }
-    foeCache.set(key, { tick: now, list });
-    return list;
-}
-
-/** 最近的敌对目标（没有返回 undefined）。
- *  range > 0 走带半径的原生查询（常态）；range <= 0 走全维度缓存。
- *  **别把 range 配成 0**：那是"本维度有怪就举"的老行为，会让她一路举盾慢走。 */
-function nearestFoe(entity) {
-    let faction;
-    let filter;
-    try {
-        faction = factionOf(entity);
-        filter = enemyFilterOf(faction);
-    } catch (e) {
-        return undefined;
-    }
-    if (!filter) return undefined;
-
-    const range = CONFIG.shield.range;
-    let list;
-    try {
-        list = range > 0
-            ? entity.dimension.getEntities(Object.assign({ location: entity.location, maxDistance: range }, filter))
-            : foeList(entity.dimension, filter);
-    } catch (e) {
-        return undefined;
-    }
-    if (!list || !list.length) return undefined;
-
-    // 名单本身就是「该阵营的敌人集合」（camp_faction 里同一个 filter），
-    // 所以不用再逐个 isHostile（那等于把 matches 重跑一遍）。
-    let best;
-    let bestSq = Infinity;
-    const p = entity.location;
-    for (const e of list) {
-        if (!e || !e.isValid || e.id === entity.id) continue;
-        let l;
-        try { l = e.location; } catch (err) { continue; }
-        const dsq = (l.x - p.x) ** 2 + (l.y - p.y) ** 2 + (l.z - p.z) ** 2;
-        if (dsq < bestSq) {
-            bestSq = dsq;
-            best = e;
-        }
-    }
-    return best;
-}
-
 /*
- * 贴脸探测的轮次计数：entityId → 已空跑的轮数。
- * 装盾不打架是常态，恰好每轮都要走第三档，不节流就是每只女仆每 5 tick 一次 getEntities。
- * 用轮次而不是绝对 tick：重进世界后 currentTick 归零，绝对 tick 会算出负数导致永不查询。
- * 每 probeRounds 轮探一次，间隔内挨打会由威胁记忆立刻接上，不会漏挡。
- */
-const foeProbe = new Map();
-
-function probeFoe(entity) {
-    let id;
-    try { id = entity.id; } catch (e) { return undefined; }
-    const rounds = CONFIG.shield.probeRounds > 0 ? CONFIG.shield.probeRounds : 1;
-    const n = ((foeProbe.get(id) || 0) + 1) % rounds;
-    foeProbe.set(id, n);
-    if (foeProbe.size > 64) foeProbe.clear(); // 实体卸载后 id 会变，别让它无限长
-    if (n !== 0) return undefined;
-    return nearestFoe(entity);
-}
-
-/* 两实体距离的平方（读不到位置按无穷远处理） */
-function distSq(a, b) {
-    try {
-        const p = a.location;
-        const q = b.location;
-        return (p.x - q.x) ** 2 + (p.y - q.y) ** 2 + (p.z - q.z) ** 2;
-    } catch (e) {
-        return Infinity;
-    }
-}
-
-/*
- * 她真的在交战吗 —— 举盾的唯一判据，三档从严到宽：
- * ① 索敌给她设的 entity.target；② 受击记下的威胁 dm:threat_target_id（6 秒有效）；
- * ③ range 格内的敌对目标（贴脸、还没锁定也得挡）。
- * 三档都没有 = 没在打架 = 不举盾。举盾要乘 slowFactor，全维度扫描会让她一路举盾慢走。
+ * 她真的在交战吗 —— 举盾判据，只认两个真实来源：
+ * ① JSON 的索敌 tag dm_has_target：on_target_acquired 加，on_target_escape → silent →
+ *    attack_reset（1.5s timer）摘。引擎自己锁上或丢掉目标才会变，墙后、地洞里的怪不参与。
+ * ② 受击记下的威胁 dm:threat_target_id（6 秒有效）—— 挨过打就是真在挨打。
+ * 不做任何半径扫描：那等于「看得见墙后的怪」，会让她一路虚举盾慢走。
  */
 function engagedFoe(entity) {
-        // ① 她锁定的目标。超出 lockRange 不算：nearest_attackable_target 的 max_dist 是 24，
-        // 照单全收会变成「24 格外刚看见怪就举盾慢走」
     try {
-        const t = entity.target;
-        if (t && t.isValid && isHostile(entity, t) && distSq(entity, t) <= CONFIG.shield.lockRange ** 2) {
-            return t;
-        }
-    } catch (e) { /* target 读不到就当没锁定 */ }
+        if (hasTargetTag(entity, factionOf(entity))) return true;
+    } catch (e) { /* 实体已失效 */ }
 
-        // ② 挨打记下的威胁。tick 是绝对 tick：负数说明是上一局残留（重进世界后归零），丢
+        // 挨打记下的威胁。tick 是绝对 tick：负数说明是上一局残留（重进世界后归零），丢
     try {
         const tid = entity.getDynamicProperty("dm:threat_target_id");
         const ttick = entity.getDynamicProperty("dm:threat_target_tick") ?? 0;
         const age = system.currentTick - ttick;
         if (typeof tid === "string" && tid && age >= 0 && age < 120) {
             const t = world.getEntity(tid);
-            if (t && t.isValid && isHostile(entity, t)) return t;
+            if (t && t.isValid && isHostile(entity, t)) return true;
         }
     } catch (e) { /* 忽略 */ }
 
-        // ③ 贴脸兜底（节流：每 probeRounds 轮探一次，见 probeFoe）
-    return probeFoe(entity);
+    return false;
 }
 
-/*
- * 脱战宽限 —— 完全交给 manager，JS 不记账、不轮询、不存时间戳。
- *
- * 引擎侧的完整链条在 attackable_target_manager.js 的 TargetSensorManager（EVENT_ACQUIRED = "attack"、
- * EVENT_LOST = "silent"）：每帧对已注册干员检查 entity.target ——
- *   ① 锁定目标 / 换人        → triggerEvent("attack")
- *   ② 目标没了（走远、被清）  → triggerEvent("silent")
- *   ③ 目标实体被移除（死亡）  → entityRemove 钩子 _notifyTargetRemoved 补发 "silent"
- * 前置是实体属性 dm:target_sensor === "on"（dm34 / dm34_1 默认就是 on），否则它整段不工作。
- *
- * dm34.json / dm34_1.json 里接的是与 dm0 同构的两级衰减：
- *   attack           → 摘 attack_reset / shield_grace，`tag @s add dm_shield_hold`（+ dm_has_target）
- *   silent           → 挂 attack_reset（1.5s 循环 timer，去抖，只走一次就自摘）
- *   attack_reset     → 摘 attack_reset、挂 shield_grace、摘 dm_has_target
- *   shield_grace     → 12s 一次性 timer
- *   shield_grace_end → 摘 shield_grace、`tag @s remove dm_shield_hold`
- *
- * 所以「12 秒」写在 JSON 的 shield_grace 组（minecraft:timer.time），改时长动 JSON，不动这里。
- * JS 只认一个 tag：零状态、零 Map、零额外 getEntities，也不碰任何 movement 组。
- * 注意超时是 1.5s 去抖 + 12s 计时 = 最后一次看见敌人后约 13.5s 放盾。
- */
-const GRACE_TAG = "dm_shield_hold";
-
-function hasGrace(entity) {
-    try { return entity.hasTag(GRACE_TAG); } catch (e) { return false; }
-}
-
-/* 战斗姿态：索敌到 / 挨过打 / 贴脸才举盾（见 engagedFoe）。闲置态直接不举 —— 那时她连盾都不该有 */
+/* 战斗姿态：严格只认 dm_has_target（+ 挨打记下的威胁），没 tag 就放下。
+ * 12 秒宽限已删（连同 dm_shield_hold）：脱战只由 JSON 的 1.5s 去抖负责。 */
 function shouldBlock(entity) {
     if (isIdleState(entity)) return false;
     if (!canHoldShield(entity)) return false;
-    if (engagedFoe(entity)) return true;
-        // 敌人没了但 manager 的 12 秒宽限还没走完 → 继续举着（姿势与慢速一起保留）
-    return hasGrace(entity);
+    return engagedFoe(entity);
 }
 
 /*
@@ -569,7 +444,6 @@ function onTick(entity) {
     if (isIdleState(entity)) {
         const n = stowShield(entity);
         if (n) tell("待命/闲置状态不持盾，盾牌已收进背包。");
-        try { entity.removeTag(GRACE_TAG); } catch (e) { /* 忽略 */ }
         return false; // 交给通用模块立刻收盾
     }
 
