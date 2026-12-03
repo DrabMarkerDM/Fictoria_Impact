@@ -6435,6 +6435,7 @@
         "add": {
           "component_groups": [
             "default",
+            "follow_test",
             "dm_mine",
             "dm_walk_mine"
           ]
@@ -6452,8 +6453,6 @@
             "dm_walk_chop",
             "spear",
             "sit",
-            "follow",
-            "follow_test",
             "cook",
             "cook_1a",
             "cook_1b",
@@ -6490,6 +6489,7 @@
         "add": {
           "component_groups": [
             "default",
+            "follow_test",
             "dm_chop",
             "dm_walk_chop"
           ]
@@ -6507,8 +6507,6 @@
             "dm_walk_mine",
             "spear",
             "sit",
-            "follow",
-            "follow_test",
             "cook",
             "cook_1a",
             "cook_1b",
