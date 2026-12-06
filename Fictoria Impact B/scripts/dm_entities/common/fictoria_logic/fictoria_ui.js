@@ -26,6 +26,9 @@ import { t } from "../core/i18n.js";
 const CONFIG = {
     homeRadius: 32,
     checkInterval: 30,
+    // 巡逻登记对账周期（独立于守卫主循环）：100 tick = 5 秒。
+    // 100 不是 checkInterval(30) 的整数倍，所以必须独立 runInterval，不能塞进 guardCounter 取模。
+    reconcileTicks: 100,
     statusCheckTicks: 20,
     uiCooldown: 10,
     verifyWaitTicks: 10,
@@ -401,6 +404,51 @@ function initFictoriaUI() {
         } catch (_) {}
     }
 
+    //  巡逻登记对账（周期性）
+
+    //  patrolUnits 只是内存缓存，不是持久数据。重进世界时首次扫描可能错过实体
+    //  （那一刻它的区块还没 tick，getDynamicProperty 会抛或读到空），
+    //  而原来「只有 Set 全空才重建」：Set 里只要残留一只未 tick 的 id，
+    //  就再也不触发重建 —— 漏登记的那只永远不检查、越界也不传送，
+    //  必须打开 UI 让 getUnitStatus 补回才恢复。存档越久、重进越多越容易踩到。
+    //  这里无条件对账，只读 DP.mode，不碰骑乘恢复（那条只在 rehydratePatrolUnits 跑一次）。
+
+    function reconcilePatrolUnits() {
+        const wasEmpty = patrolUnits.size === 0;
+
+        try {
+            forEachUnitOfTypes(FEATURE_TYPES.friendly, (unit) => {
+                let mode;
+
+                try {
+                    mode = unit.getDynamicProperty(DP.mode);
+                } catch (_) {
+                    return;
+                }
+
+                if (mode === MODE.PATROL) {
+                    // 已在表内：只补 tag，不重读 home/dim（缺了 guardCheck 自己会 saveHome），
+                    // 否则 5 秒一轮会把 readHome 的 JSON.parse 白跑一遍。
+                    if (patrolUnits.has(unit.id)) {
+                        if (!unit.hasTag(PATROL_TAG)) markPatrol(unit);
+                        return;
+                    }
+
+                    ensurePatrol(unit);
+                } else if (patrolUnits.has(unit.id)) {
+                    patrolUnits.delete(unit.id);
+                    unmarkPatrol(unit);
+                }
+            });
+        } catch (_) {}
+
+        // 冷启动补登记成功的这一刻，实体才真读得到 —— 顺手把骑乘组件组补回来
+        // （mount_ride 不持久，重进世界后状态在、组没了）。只在 Set 由空转非空时跑一次。
+        if (wasEmpty && patrolUnits.size > 0) {
+            rehydratePatrolUnits();
+        }
+    }
+
     //  守卫主循环（30 tick）
 
     let guardCounter = 0;
@@ -408,7 +456,7 @@ function initFictoriaUI() {
     system.runInterval(() => {
         guardCounter++;
 
-        // 如果当前内存里没有巡逻单位，偶尔尝试重建一次
+        // Set 全空时再走一次完整恢复（含重进世界的骑乘组件组补回）
         if (patrolUnits.size === 0) {
             if (guardCounter % 10 === 0) {
                 rehydratePatrolUnits();
@@ -437,9 +485,21 @@ function initFictoriaUI() {
                 }
             } catch (_) {}
 
-            guardCheck(unit);
+            // 单只出错不许拖垮整张表：guardCheck 里的 getDynamicProperty(DP.dim) 没有保护，
+            // 一只读失败就会中断整个 for，后面的巡逻单位全部漏检。
+            try {
+                guardCheck(unit);
+            } catch (_) {}
         }
     }, CONFIG.checkInterval);
+
+    //  巡逻登记对账主循环（100 tick = 5 秒，独立于上表）
+
+    //  patrolUnits 是内存缓存、不是持久数据。重进世界时首次扫描可能错过实体
+    //  （那一刻区块还没 tick，getDynamicProperty 会抛或读到空），而老实现「只有
+    //  Set 全空才重建」：Set 里残留一只未 tick 的 id 就再也不重建 —— 越界不传送，
+    //  必须开 UI 让 getUnitStatus 补回。这里 5 秒无条件对账，与守卫检查节奏解耦。
+    system.runInterval(reconcilePatrolUnits, CONFIG.reconcileTicks);
 
     //  启动后延迟恢复
 
