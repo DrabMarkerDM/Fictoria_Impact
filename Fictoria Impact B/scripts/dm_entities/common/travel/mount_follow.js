@@ -15,8 +15,14 @@
  * `ride @s stop_riding`），两条相差约 1 tick。只要这个动作存在，她就会立刻被放回附近的马背
  * （玩家骑马时她正跟着，马就在 4 格内），于是变成高频「上马↔下马」。
  * 把两条链**整块停掉**后用户实测「压根不骑了」，恢复即复现 ⇒ 已永久删除。
- * 本模块从此**不再对骑乘状态做任何纠正**，只做「跟随推载具」；下马只剩玩家主动点 UI 的
+ * 本模块的「未授权自动下马」永久不存在；下马只剩玩家主动点 UI 的
  * `dismountNow`（她确实骑着时才发正常的 stop_riding）。
+ *
+ * 🔴 2026-12-05 `trySeat`：mode 开 + 座位为空 + 非战斗 → 坐上 4 格内最近的可坐实体（含坐垫）。
+ * 不是上面那个 bug 的复活 —— 未授权下马链仍永久删除，这里只单向「坐上」。
+ * 🔴 静态座（无 `health`）**只坐不推、不脱困传送**：applyImpulse 推不动家具，
+ *    checkVehicleRescue 会把人家的坐垫搬到你脚边。
+ * JSON 的 `find_mount(within_radius 16)` 保留 —— 它负责走过去骑远处坐骑，本函数只管紧邻的。
  * 战斗走位归引擎（mount_pathing + 攻击行为），近战 /
  * 远程 / 冲刺的冲量由 main.js 打在她本人身上，不再推载具；只有「跟随玩家」模式才推载具，走本
  * 模块的独立通道（直接 applyImpulse）。船 / 竹筏 / 带箱子的船不在本模块 —— 见
@@ -85,6 +91,8 @@ const MAX_ACCEL = 0.02;
 
 const CONFIG = {
     scanIntervalTicks: 20,
+    seatSearchRadius: 4,       // 直接落座半径；16 格走过去骑仍归 JSON find_mount
+    seatSeekRetryTicks: 20,    // 落座重试间隔；找不到座位也计冷却，否则退化成每 tick 扫描
     // 下马重试：每 4 tick 发一次，最多 12 次（约 2.4 秒）
     dismountRetryTicks: 4,
     dismountAttempts: 12,
@@ -135,6 +143,9 @@ const Drive = new Map();
 
 /** id -> { x, z, t, tries, next }。上坡辅助的位移采样。 */
 const Climb = new Map();
+
+/** id -> 上次「试着坐下」的 tick（节流用）。 */
+const SeatSeek = new Map();
 
 function log(...args) {
     if (CONFIG.debug) {
@@ -218,6 +229,7 @@ function scan(nowTick) {
             Drive.delete(id);
             LastFace.delete(id);
             Climb.delete(id);
+            SeatSeek.delete(id);
         }
     }
 }
@@ -320,6 +332,114 @@ function climbBusy(id, nowTick) {
     const rec = Climb.get(id);
     if (!rec || !rec.lastHop) return false;
     return nowTick - rec.lastHop < (CONFIG.climbResetTicks || 60);
+}
+
+// 船 / 竹筏 / 矿车归 vehicle_follow。🔴 必须先剥命名空间再比后缀，否则前缀带 boat/raft 会误判。
+function isWaterOrRailVehicle(typeId) {
+    const id = String(typeId).replace(/^minecraft:/, "");
+
+    return id.endsWith("boat") || id.endsWith("raft") || id.endsWith("minecart");
+}
+
+// 只有生物载具吃冲量与脱困传送：有 health **且** 有 movement。
+// 坐垫这类静态座两者皆无 → 只坐不推；船 / 矿车虽有 health 但归 vehicle_follow。
+function isMobVehicle(e) {
+    try {
+        if (isWaterOrRailVehicle(e.typeId)) return false;
+        return !!e.getComponent("minecraft:health") && !!e.getComponent("minecraft:movement");
+    } catch (_) {
+        return false;
+    }
+}
+
+// 有 rideable + 有空位 + 不是自己 + 不骑同类 + 不是船/矿车。
+// 🔴 不限定 families：坐垫大多不是 mob，加 `families:["mob"]` 会把坐垫整套漏掉。
+function isSeatable(e, self) {
+    if (!e || !e.isValid || e.id === self.id) return false;
+    if (e.typeId === self.typeId) return false;            // 两只女仆互相骑会叠罗汉
+    if (isWaterOrRailVehicle(e.typeId)) return false;      // 船 / 矿车归 vehicle_follow
+
+    try {
+        const rideable = e.getComponent("minecraft:rideable");
+
+        if (!rideable) return false;
+
+        const riders = rideable.getRiders?.() ?? [];
+        const seats = rideable.seatCount ?? 1;
+
+        return riders.length < seats;
+    } catch (_) {
+        return false;
+    }
+}
+
+/** 4 格内最近的可坐实体（含坐垫）。 */
+function findSeat(unit) {
+    let list;
+
+    try {
+        list = unit.dimension.getEntities({
+            location: unit.location,
+            maxDistance: CONFIG.seatSearchRadius,
+        });
+    } catch (_) {
+        return undefined;
+    }
+
+    const ul = unit.location;
+    const maids = getMaids();
+    let best;
+    let bestSq = Infinity;
+
+    for (const e of list) {
+        if (!isSeatable(e, unit)) continue;
+        // 不骑干员：同类同型已挡，但不同型（dm34 坐 dm35）也得挡，否则叠罗汉
+        if (maids.has(e.id)) continue;
+
+        const loc = e.location;
+        const dx = loc.x - ul.x;
+        const dy = loc.y - ul.y;
+        const dz = loc.z - ul.z;
+        const sq = dx * dx + dy * dy + dz * dz;
+
+        if (sq < bestSq) {
+            bestSq = sq;
+            best = e;
+        }
+    }
+
+    return best;
+}
+
+/*
+ * 🔴 用 /ride 而不是让 find_mount 走过去：坐垫这种小目标 find_mount 选不出寻路落点。
+ * 🔴 选择器必须带坐标：只靠 c=1 会挑到旁边座位已满的同型实体。
+ */
+function trySeat(unit, nowTick) {
+    if (ridingOn(unit)) return;
+    if (isPlayerMounted(unit)) return;                     // 玩家正骑着她 → 不许动
+
+    const last = SeatSeek.get(unit.id) ?? -99999;
+
+    if (nowTick - last < CONFIG.seatSeekRetryTicks) return;
+
+    // 🔴 set 必须在 findSeat 之前：找不到座位也要进冷却，
+    // 否则 SeatSeek 永不更新 → 每 tick 一次 getEntities(半径 4)。
+    SeatSeek.set(unit.id, nowTick);
+
+    if (isInCombat(unit, factionOf(unit))) return;
+
+    const seat = findSeat(unit);
+
+    if (!seat) return;
+
+    const l = seat.location;
+    const pos = `x=${l.x.toFixed(2)},y=${l.y.toFixed(2)},z=${l.z.toFixed(2)}`;
+
+    try {
+        unit.runCommand(`ride @s start_riding @e[type=${seat.typeId},${pos},r=1.4,c=1]`);
+        log(`[MountFollow] ${unit.typeId} → 坐上 ${seat.typeId}`);
+    } catch (_) { /* 座位被抢 / 实体刚消失 → 下一轮再试 */ }
 }
 
 function sendDismount(unit) {
@@ -471,6 +591,12 @@ function pumpFollow(nowTick) {
                 continue;
             }
 
+            // 静态座 / 船 / 矿车整块让位（判据见 isMobVehicle）
+            if (!isMobVehicle(mount)) {
+                release(id);
+                continue;
+            }
+
             if (Dismounting.has(id) || isPlayerMounted(unit)) {
                 release(id);
                 continue;
@@ -609,6 +735,14 @@ function tick() {
 
     pumpDismount(nowTick);
     pumpMount();
+
+    // 4 格内直接落座，只遍历 Tracked（mode 开着的）
+    for (const [, unit] of Tracked) {
+        try {
+            trySeat(unit, nowTick);
+        } catch (_) { }
+    }
+
     pumpFollow(nowTick);
 }
 
@@ -624,5 +758,5 @@ export function initMountFollow() {
     // 这一条路径只遍历 Tracked（通常 0-3 只），空转成本可以忽略。
     system.runInterval(tick, 1);
 
-    console.warn("[MountFollow] 骑乘已加载：跟随推载具（无自动上马、无自动下马）");
+    console.warn("[MountFollow] 骑乘已加载：4 格落座 + 跟随推载具（无自动上马、无自动下马）");
 }

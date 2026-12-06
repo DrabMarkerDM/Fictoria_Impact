@@ -38,10 +38,31 @@ const AQUA_CHARGE_H_DIST_FACTOR = 3;
 // 会传进海底方块卡住窒息，所以落点自己判一次（最多抬 3 格）。
 const TELEPORT_UP_SEARCH = 3;
 
+// 冲刺朝向：只写 rotation，不碰速度 / 到位判定。
+// Bedrock：yaw 0 面向 +Z，90 面向 -X（与 mount_follow.yawToward 同源）。
+const YAW_PER_RAD = 180 / Math.PI;
+
+const CHARGE_FACE_INTERVAL = 2;    // 2 tick 一次；再大就能看出「歪着冲」
+const CHARGE_FACE_DEAD_ZONE = 20;  // 偏差 < 20° 不动，AI 本来就在看目标时不插手
+
 function meleeLog(...args) {
     if (DEBUG_MELEE) {
         console.warn(...args);
     }
+}
+
+/*
+ * 🔴 只能用 teleport 的 rotation：`setRotation` 对 mob 无效 —— dm34 的 default 组挂着
+ * look_at_target(0.06 / 38 格) / random_look_around(概率默认 1.0)，look control 每 tick 重写朝向。
+ * 🔴 keepVelocity 必带：冲刺靠逐 tick 冲量加速，清一次速度就是一帧顿。
+ */
+function chargeFacePush(subject, yaw) {
+    try {
+        subject.teleport(subject.location, {
+            rotation: { x: 0, y: yaw },
+            keepVelocity: true,
+        });
+    } catch (_) { }
 }
 
 function getDistSq(a, b) {
@@ -177,6 +198,9 @@ const HpSamplesCache = new Map();
 // 对齐实体实例：重载即视为初次见面，宁可少触发一次栅栏，也不要拿旧快照误判。
 const MeleeSnap = new Map();
 
+/** id -> 上次冲刺朝向修正的 tick（节流用，见 _faceChargeTarget）。 */
+const ChargeFace = new Map();
+
 function msGet(unit, key, dflt) {
     try {
         const s = MeleeSnap.get(unit.id);
@@ -205,6 +229,7 @@ registerEntityRemoveHandler("melee_cache", (event) => {
         MeleeCycleCache.delete(id);
         HpSamplesCache.delete(id);
         MeleeSnap.delete(id);
+        ChargeFace.delete(id);
     } catch (_) {}
 }, REMOVE_PRIORITY.MELEE_CACHE);
 
@@ -212,6 +237,7 @@ registerEntityRemoveHandler("melee_cache", (event) => {
 try {
     world.afterEvents.entityLoad.subscribe((ev) => {
         try { MeleeSnap.delete(ev.entity.id); } catch (_) { }
+        try { ChargeFace.delete(ev.entity.id); } catch (_) { }
     });
 } catch (_) { }
 
@@ -1267,6 +1293,11 @@ export class MovementMelee {
                 );
             }
 
+            // 只在「本帧确实在冲」时补：dm:melee_charging 由 _aggressive/_balanced 置位与清零。
+            if (unit.getDynamicProperty("dm:melee_charging") === 1) {
+                MovementMelee._faceChargeTarget(unit, target, nowTick);
+            }
+
             // 写入指令速度
 
             // 改造前是 3 次 setDynamicProperty（持久化通道）。
@@ -1409,6 +1440,15 @@ export class MovementMelee {
                     }
                 } catch (_) { }
 
+                // 落地也补朝向，否则继承冲刺途中被 AI 拧歪的最后朝向。
+                const landingYaw = MovementMelee._yawToward(landing, tLoc.x, tLoc.z);
+
+                const dashOpts = { checkForBlocks: true };
+
+                if (landingYaw !== undefined) {
+                    dashOpts.rotation = { x: 0, y: landingYaw };
+                }
+
                 try {
                     dashTarget.teleport(
                         {
@@ -1416,9 +1456,7 @@ export class MovementMelee {
                             y: landing.y,
                             z: landing.z
                         },
-                        {
-                            checkForBlocks: true
-                        }
+                        dashOpts
                     );
 
                     dashTarget.clearVelocity();
@@ -1959,6 +1997,62 @@ export class MovementMelee {
             velZ,
             jumpImpulse
         };
+    }
+
+    static _yawToward(from, tx, tz) {
+        const dx = tx - from.x;
+        const dz = tz - from.z;
+
+        if (Math.abs(dx) < 0.01 && Math.abs(dz) < 0.01) return undefined;
+
+        return Math.atan2(-dx, dz) * YAW_PER_RAD;
+    }
+
+    /*
+     * 只写 rotation。转的是**实体朝向**（整个模型跟转），不是 head 骨骼（那是 look_yaw，只动头）。
+     * 骑乘冲刺时转坐骑 —— 对骑手 teleport 会直接断骑乘。
+     */
+    static _faceChargeTarget(unit, target, nowTick) {
+        try {
+            if (!target || !target.isValid) return;
+
+            const last = ChargeFace.get(unit.id) ?? -99999;
+
+            if (nowTick - last < CHARGE_FACE_INTERVAL) return;
+
+            // 骑乘中：转坐骑让她跟着转。没骑东西就转她自己。
+            let subject = unit;
+
+            try {
+                const mount = unit.getComponent("minecraft:riding")?.entityRidingOn;
+
+                if (mount && mount.isValid) subject = mount;
+            } catch (_) { }
+
+            const yaw = MovementMelee._yawToward(
+                subject.location,
+                target.location.x,
+                target.location.z
+            );
+
+            if (yaw === undefined) return;
+
+            try {
+                const now = subject.getRotation().y;
+                let delta = yaw - now;
+
+                while (delta > 180) delta -= 360;
+                while (delta < -180) delta += 360;
+
+                if (Math.abs(delta) < CHARGE_FACE_DEAD_ZONE) return;
+            } catch (_) {
+                // 读不到朝向就照转：冲刺中背对目标比多转一次更难看
+            }
+
+            ChargeFace.set(unit.id, nowTick);
+
+            chargeFacePush(subject, yaw);
+        } catch (_) { }
     }
 
     // 清速
