@@ -2,7 +2,7 @@
  * cook.js — 烹饪：JS 计时器（进度存动态属性）+ 连续烹饪 + 空炒 + 自动开锅。
  * 出锅后收进背包；背包还有生食就立刻下一锅，没有也不 back —— 保持 variant 4 的空炒动画
  * （RP 由 query.variant == 4 驱动），等新食材或玩家中断。
- * 进入：手持生食右键（任何状态）/ 空手闲置时背包有生食。潜行右键打断会置
+ * 进入：手持生食右键（任何状态）/ 空手闲置时背包有生食（**且不在跟随状态**）。潜行右键打断会置
  * dm34:autocook=0，之后不再自动开锅。
  * 每一步各自 try：整段一个大 try 会一次抛错就永远跑不到收尾（卡在动画里）。
  */
@@ -15,6 +15,8 @@ import { dropItemNear, putIntoContainer, compactStacks } from "../core/slot_io.j
 import { bagFirstOf } from "../combat/guard.js";
 // 女仆名单直接用目标管理引擎每 5 tick 扫出来的那份，不再自己 getEntities
 import { forEachMaid } from "../../common/core/maid_registry.js";
+// 跟随判据的唯一入口：UI 的 fictoria_ui:mode 优先，1/2 必须短路
+import { isFollowing } from "../../common/travel/follow_recall.js";
 
 const DM34 = "player:dm34";
 const AUTO_PROP = "dm34:autocook";   // 1 / 未设置 = 允许自动烹饪；0 = 玩家手动中断过，暂停自动
@@ -436,6 +438,10 @@ export function tryAutoCook(entity) {
 
     const st = resolveState(entity);
     if (!st || st.key !== "in1") return false;
+    // 🔴 跟随状态下不自动开锅：跟随要随时跟得上主人，端起锅就掉队。
+    //    判据只认 follow_recall.isFollowing（UI 写过 mode 就认它，1/2 短路），
+    //    不许在这里另判 follow 组或背包指令物品 —— 那是第二份判据。
+    if (isFollowing(entity)) return false;
     // 采集任务在身（挖矿 / 砍树）→ 别掏锅：她正扛着镐，切烹饪会把工具留在记录里
     try {
         if (entity.getDynamicProperty(CONFIG.gather.jobProp)) return false;
