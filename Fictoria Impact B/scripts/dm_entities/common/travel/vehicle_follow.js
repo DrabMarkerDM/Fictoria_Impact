@@ -194,6 +194,12 @@ function hasHeightStep(vehicle, target, dimension) {
 export function teleportVehicleNearPlayer(vehicle, owner) {
     const spot = findLandingSpot(owner);
 
+    // 主人在空中（创造飞行 / 鞘翅 / 虚空上方）→ 没有可站落点，传过去载具也是丢在半空
+    if (!spot) {
+        log(`[VehicleFollow] ${vehicle.typeId} 跳过救援：主人周围无可站落点`);
+        return false;
+    }
+
     try {
         vehicle.teleport(spot, { dimension: owner.dimension });
         Stuck.delete(vehicle.id);
