@@ -6188,6 +6188,9 @@
             "minecraft:mangrove_leaves",
             "minecraft:cherry_leaves",
             "minecraft:pale_oak_leaves",
+            "minecraft:red_poplar_leaves",
+            "minecraft:orange_poplar_leaves",
+            "minecraft:yellow_poplar_leaves",
             "minecraft:azalea_leaves",
             "minecraft:azalea_leaves_flowered"
           ]
@@ -6222,6 +6225,8 @@
             "minecraft:nether_gold_ore",
             "minecraft:redstone_ore",
             "minecraft:deepslate_redstone_ore",
+            "minecraft:lit_redstone_ore",
+            "minecraft:lit_deepslate_redstone_ore",
             "minecraft:lapis_ore",
             "minecraft:deepslate_lapis_ore",
             "minecraft:diamond_ore",
@@ -6255,6 +6260,7 @@
             "minecraft:mangrove_log",
             "minecraft:cherry_log",
             "minecraft:pale_oak_log",
+            "minecraft:poplar_log",
             "minecraft:crimson_stem",
             "minecraft:warped_stem"
           ]
@@ -6290,6 +6296,8 @@
             "minecraft:nether_gold_ore",
             "minecraft:redstone_ore",
             "minecraft:deepslate_redstone_ore",
+            "minecraft:lit_redstone_ore",
+            "minecraft:lit_deepslate_redstone_ore",
             "minecraft:lapis_ore",
             "minecraft:deepslate_lapis_ore",
             "minecraft:diamond_ore",
@@ -6329,6 +6337,7 @@
             "minecraft:mangrove_log",
             "minecraft:cherry_log",
             "minecraft:pale_oak_log",
+            "minecraft:poplar_log",
             "minecraft:crimson_stem",
             "minecraft:warped_stem"
           ]

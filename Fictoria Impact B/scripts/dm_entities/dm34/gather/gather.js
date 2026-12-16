@@ -36,8 +36,9 @@ const DM34 = "player:dm34";
 
 /*
  * 挖矿目标（矿石 + 远古残骸）。
- * ⚠ 不要写 minecraft:lit_redstone_ore —— 那是 Java 版 id，基岩只有一个 redstone_ore。
- * 写进 JSON 的 breakable_blocks / target_blocks 会让整个组件加载失败，连带 break_blocks 报废
+ * 红石矿被踩亮 / 充能后变成独立的 lit_redstone_ore / lit_deepslate_redstone_ore
+ * （基岩版真的有这两个 ID：1.26.70 官方 vanilla-data 的 BlockIds 里有，不是 Java 专属）。
+ * 不列它们的话，她走到矿上把矿踩亮的瞬间目标就从白名单里消失，裂痕拆掉再重找。
  */
 const MINES = new Set([
     "minecraft:coal_ore", "minecraft:deepslate_coal_ore",
@@ -45,6 +46,7 @@ const MINES = new Set([
     "minecraft:copper_ore", "minecraft:deepslate_copper_ore",
     "minecraft:gold_ore", "minecraft:deepslate_gold_ore", "minecraft:nether_gold_ore",
     "minecraft:redstone_ore", "minecraft:deepslate_redstone_ore",
+    "minecraft:lit_redstone_ore", "minecraft:lit_deepslate_redstone_ore",
     "minecraft:lapis_ore", "minecraft:deepslate_lapis_ore",
     "minecraft:diamond_ore", "minecraft:deepslate_diamond_ore",
     "minecraft:emerald_ore", "minecraft:deepslate_emerald_ore",
@@ -52,11 +54,12 @@ const MINES = new Set([
     "minecraft:ancient_debris",
 ]);
 
-/** 砍树目标（原木 + 下界菌柄） */
+/** 砍树目标（原木 + 下界菌柄）。poplar_log 是 26.50 斑驳森林的杨木 */
 const CHOPS = new Set([
     "minecraft:oak_log", "minecraft:spruce_log", "minecraft:birch_log",
     "minecraft:jungle_log", "minecraft:acacia_log", "minecraft:dark_oak_log",
     "minecraft:mangrove_log", "minecraft:cherry_log", "minecraft:pale_oak_log",
+    "minecraft:poplar_log",
     "minecraft:crimson_stem", "minecraft:warped_stem",
 ]);
 
@@ -67,12 +70,14 @@ const MINE_IDS = Array.from(MINES);
 /*
  * 树叶。判定自然树时用作「向上那条链的终点」（见 analyzeColumn）：
  * 从树干任意一块向上走、一路同种原木、最后碰到树叶才算树。旧 id leaves / leaves_2 一并收
+ * 斑驳森林的杨树有三色叶（red/orange/yellow_poplar_leaves），三色都要收
  */
 const LEAVES = new Set([
     "minecraft:oak_leaves", "minecraft:spruce_leaves", "minecraft:birch_leaves",
     "minecraft:jungle_leaves", "minecraft:acacia_leaves", "minecraft:dark_oak_leaves",
     "minecraft:mangrove_leaves", "minecraft:cherry_leaves", "minecraft:pale_oak_leaves",
-    "minecraft:azalea_leaves", "minecraft:flowering_azalea_leaves",
+    "minecraft:red_poplar_leaves", "minecraft:orange_poplar_leaves", "minecraft:yellow_poplar_leaves",
+    "minecraft:azalea_leaves", "minecraft:azalea_leaves_flowered",
     "minecraft:leaves", "minecraft:leaves_2",
 ]);
 /** 批量扫树冠用（必须在 LEAVES 之后，否则模块加载期就 TDZ 炸掉 —— 2026-11-15 事故） */
@@ -111,6 +116,8 @@ const ORE_FAMILY = {
     "minecraft:nether_gold_ore": "gold",
     "minecraft:redstone_ore": "redstone",
     "minecraft:deepslate_redstone_ore": "redstone",
+    "minecraft:lit_redstone_ore": "redstone",
+    "minecraft:lit_deepslate_redstone_ore": "redstone",
     "minecraft:lapis_ore": "lapis", "minecraft:deepslate_lapis_ore": "lapis",
     "minecraft:diamond_ore": "diamond", "minecraft:deepslate_diamond_ore": "diamond",
     "minecraft:emerald_ore": "emerald", "minecraft:deepslate_emerald_ore": "emerald",
@@ -142,7 +149,8 @@ const TRUNK_DIRS = [
  * 方块 → 掉落物表。格式 [物品id, 最小数量, 最大数量?, 时运模型?]
  * 🔴 数量是原版无时运的下限~上限，不是固定值：铜 2-5、青金石 4-9、下界金 2-6 是范围随机；
  * 红石是离散均匀（时运每级上限 +1）；其余走倍率型（见 enchant.js 的 fortuneAmount）。
- * ⚠ 不要写 Java 版 id（lit_redstone_ore 之类）
+ * ⚠ 写错方块 id 会让整条记录静默失效：基岩版下界石英矿就叫 quartz_ore（没有 nether_quartz_ore），
+ *   而 lit_redstone_ore / lit_deepslate_redstone_ore 是基岩版真实存在的点亮红石矿 ID。
  */
 const DROPS = {
     "minecraft:coal_ore": ["minecraft:coal", 1],
@@ -156,6 +164,8 @@ const DROPS = {
     "minecraft:nether_gold_ore": ["minecraft:gold_nugget", 2, 6],
     "minecraft:redstone_ore": ["minecraft:redstone", 4, 5, "uniform"],
     "minecraft:deepslate_redstone_ore": ["minecraft:redstone", 4, 5, "uniform"],
+    "minecraft:lit_redstone_ore": ["minecraft:redstone", 4, 5, "uniform"],
+    "minecraft:lit_deepslate_redstone_ore": ["minecraft:redstone", 4, 5, "uniform"],
     "minecraft:lapis_ore": ["minecraft:lapis_lazuli", 4, 9],
     "minecraft:deepslate_lapis_ore": ["minecraft:lapis_lazuli", 4, 9],
     "minecraft:diamond_ore": ["minecraft:diamond", 1],
@@ -182,16 +192,18 @@ const HARDNESS = {
     "minecraft:iron_ore": 15,
     "minecraft:gold_ore": 15,
     "minecraft:redstone_ore": 15,
+    "minecraft:lit_redstone_ore": 15,
     "minecraft:lapis_ore": 15,
     "minecraft:diamond_ore": 15,
     "minecraft:emerald_ore": 15,
     "minecraft:nether_gold_ore": 15,
-    "minecraft:nether_quartz_ore": 4,
+    "minecraft:quartz_ore": 4,
     "minecraft:deepslate_coal_ore": 23,
     "minecraft:deepslate_copper_ore": 23,
     "minecraft:deepslate_iron_ore": 23,
     "minecraft:deepslate_gold_ore": 23,
     "minecraft:deepslate_redstone_ore": 23,
+    "minecraft:lit_deepslate_redstone_ore": 23,
     "minecraft:deepslate_lapis_ore": 23,
     "minecraft:deepslate_diamond_ore": 23,
     "minecraft:deepslate_emerald_ore": 23,
