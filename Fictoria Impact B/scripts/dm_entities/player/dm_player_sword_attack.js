@@ -28,18 +28,79 @@ function debugLog(...args) {
 
 // ==================== 武器配置 ====================
 
+// step = 10 / (蓄满所需秒数 * 20)：每 tick 推进的冷却值（0→10 即蓄满）
+// 蓄满时长 T = 1 / Java 攻击速度。axe/hoe 的 step 只是未知品质兜底，
+// 已知品质由 AXE_TIERS / HOE_TIERS 按 Java 攻击速度覆盖。
 const WEAPON_CONFIG = {
-    sword:   { key: "dm_cd_sword",   step: 10 / (0.75 * 20), chargeMax: 1.5 },
-    axe:     { key: "dm_cd_axe",     step: 10 / (1.35 * 20), chargeMax: 2.5 },
-    pickaxe: { key: "dm_cd_pickaxe", step: 1 / 4,             chargeMax: 1.5 },
-    mace:    { key: "dm_cd_mace",    step: 10 / (1.65 * 20), chargeMax: 3.0 },
-    trident: { key: "dm_cd_trident", step: 10 / (1.0 * 20),  chargeMax: 2.0 },
-    hoe:     { key: "dm_cd_hoe",     step: 1,                 chargeMax: 1.5 },
-    shovel:  { key: "dm_cd_shovel",  step: 1,                 chargeMax: 1.5 }
+    sword:   { key: "dm_cd_sword",   step: (10 * 1.6) / 20 },     // Java 1.6 → 0.625s
+    axe:     { key: "dm_cd_axe",     step: 10 / (1.35 * 20) },
+    pickaxe: { key: "dm_cd_pickaxe", step: (10 * 1.2) / 20 },     // Java 1.2 → 0.833s
+    mace:    { key: "dm_cd_mace",    step: (10 * 0.6) / 20 },     // Java 0.6 → 1.667s
+    trident: { key: "dm_cd_trident", step: (10 * 1.1) / 20 },     // Java 1.1 → 0.909s
+    hoe:     { key: "dm_cd_hoe",     step: (10 * 1.0) / 20 },     // 未知品质兜底；已知品质见 HOE_TIERS
+    shovel:  { key: "dm_cd_shovel",  step: (10 * 1.0) / 20 }      // Java 1.0 → 1.0s
 };
 
+// ==================== 斧头分品质配置 ====================
+// Java 版：木/石/铜 0.8（1.25s）、铁 0.9（1.111s）、金/钻/下界合金 1.0（1.0s）
+// 基岩原版斧基础伤害偏低：木4 石5 铜5 铁6 金4 钻7 下界8；
+// Java 版是 木7 石9 铜9 铁9 金7 钻9 下界10。基岩剑又比 Java 剑整体高 1，
+// 按 Java 值直接对齐时钻/下界斧只比基岩剑高 1 点，所以每档在 Java 基础上再 +1：
+// 实际结果 木8 金8 石10 铜10 铁10 钻10 下界11（均比同品质基岩剑高 2~4 点）。
+// 这里只补基础伤害差值 delta = Java基础 - 基岩基础 + 1；锋利/力量等其余加成
+// 全部沿用基岩原版口径（锋利每级 +1.25），不做任何换算。
+const AXE_TIERS = {
+    "minecraft:wooden_axe":    { speed: 0.8, delta: 7 - 4 + 1 },
+    "minecraft:stone_axe":     { speed: 0.8, delta: 9 - 5 + 1 },
+    "minecraft:copper_axe":    { speed: 0.8, delta: 9 - 5 + 1 },
+    "minecraft:iron_axe":      { speed: 0.9, delta: 9 - 6 + 1 },
+    "minecraft:golden_axe":    { speed: 1.0, delta: 7 - 4 + 1 },
+    "minecraft:diamond_axe":   { speed: 1.0, delta: 9 - 7 + 1 },
+    "minecraft:netherite_axe": { speed: 1.0, delta: 10 - 8 + 1 }
+};
+
+function getAxeTier(item) {
+    if (!item) return null;
+    return AXE_TIERS[item.typeId] ?? null;
+}
+
+// ==================== 锄头分品质配置 ====================
+// Java 版锄头攻击速度按品质递增：木 1、金 1、石 2、铜 2、铁 3、钻 4、下界 4
+// → 蓄满时长 1.0 / 1.0 / 0.5 / 0.5 / 0.333 / 0.25 / 0.25 秒
+const HOE_TIERS = {
+    "minecraft:wooden_hoe":    { speed: 1.0 },
+    "minecraft:golden_hoe":    { speed: 1.0 },
+    "minecraft:stone_hoe":     { speed: 2.0 },
+    "minecraft:copper_hoe":    { speed: 2.0 },
+    "minecraft:iron_hoe":      { speed: 3.0 },
+    "minecraft:diamond_hoe":   { speed: 4.0 },
+    "minecraft:netherite_hoe": { speed: 4.0 }
+};
+
+function getHoeTier(item) {
+    if (!item) return null;
+    return HOE_TIERS[item.typeId] ?? null;
+}
+
+/** 当前武器每 tick 推进的冷却值（斧/锄按品质取 Java 攻击速度） */
+function getWeaponStep(item, weaponType) {
+    if (weaponType === "axe") {
+        const tier = getAxeTier(item);
+        if (tier) return (MAX_COOLDOWN * tier.speed) / 20;
+    }
+    if (weaponType === "hoe") {
+        const tier = getHoeTier(item);
+        if (tier) return (MAX_COOLDOWN * tier.speed) / 20;
+    }
+    return WEAPON_CONFIG[weaponType]?.step ?? 0;
+}
+
 const MAX_COOLDOWN = 10;
-const CHARGE_MIN_MULTIPLIER = 0.5;
+
+// 蓄力倍率按 Java 版攻击冷却公式：0.2 + ((t + 0.5) / T)² × 0.8，夹在 0.2–1.0
+// 🔴 上限 1.0 = 基岩版原版满伤（引擎本征伤害）；旧版 chargeMax(1.5/2.5…) 满蓄力加伤已删除
+const CHARGE_MIN_MULTIPLIER = 0.2;
+const CHARGE_MAX_MULTIPLIER = 1.0;
 
 // ==================== 格挡配置 ====================
 
@@ -55,6 +116,8 @@ const SWEEP_OFFSET = 2.0;
 const SWEEP_RANGE = 2.1;
 const SWEEP_DAMAGE_RATIO = 0.5;
 const SWEEP_EXTRA_ENCHANT_RATIO = 0.5;
+// 横扫触发阈值：Java 为冷却完成度 ≥84.8%（对应剑 1.6 攻速下第 11 刻，与基岩逐 tick 步进 0.8 的结果一致）
+const SWEEP_CHARGE_THRESHOLD = 0.848;
 
 // ==================== 蓄力条 UI ====================
 
@@ -144,8 +207,9 @@ function getWeaponType(item) {
     if (!item) return null;
     const typeId = item.typeId;
     if (typeId.includes("sword")) return "sword";
-    if (typeId.includes("axe")) return "axe";
+    // 🔴 pickaxe 必须排在 axe 前：pickaxe 字符串里含 "axe"，先判 axe 会把镐误认成斧头
     if (typeId.includes("pickaxe")) return "pickaxe";
+    if (typeId.includes("axe")) return "axe";
     if (typeId === "minecraft:mace") return "mace";
     if (typeId === "minecraft:trident") return "trident";
     if (typeId.includes("hoe")) return "hoe";
@@ -436,16 +500,18 @@ function resetCooldownForPlayer(player) {
 
 // ==================== 蓄力倍率计算 ====================
 
-function getChargeMultiplier(weaponType, cooldown) {
+function getChargeMultiplier(weaponType, cooldown, step) {
     const config = WEAPON_CONFIG[weaponType];
     if (!config) return 1.0;
-    const chargeMax = config.chargeMax ?? 1.5;
 
-    if (cooldown < MAX_COOLDOWN) {
-        return CHARGE_MIN_MULTIPLIER + (cooldown / MAX_COOLDOWN) * (chargeMax - CHARGE_MIN_MULTIPLIER);
-    } else {
-        return chargeMax;
-    }
+    // T = 蓄满所需刻数；t = 距上次攻击经过的刻数。cooldown 从 0 线性涨到 MAX_COOLDOWN，
+    // 所以 t/T = cooldown / MAX_COOLDOWN；+0.5 是 Java 公式里的半刻偏移。
+    const fillTicks = MAX_COOLDOWN / (step || config.step);
+    let p = cooldown / MAX_COOLDOWN + 0.5 / fillTicks;
+    if (p < 0) p = 0;
+    if (p > 1) p = 1;
+
+    return CHARGE_MIN_MULTIPLIER + (CHARGE_MAX_MULTIPLIER - CHARGE_MIN_MULTIPLIER) * p * p;
 }
 
 // ==================== 格挡激活 ====================
@@ -535,9 +601,10 @@ system.runInterval(() => {
         const weaponType = getHeldWeaponType(player);
         if (weaponType) {
             const config = WEAPON_CONFIG[weaponType];
+            const step = getWeaponStep(getMainhandItem(player), weaponType);
             let cooldown = player.getDynamicProperty(config.key) ?? 0;
             if (cooldown < MAX_COOLDOWN) {
-                cooldown += config.step;
+                cooldown += step;
                 if (cooldown > MAX_COOLDOWN) cooldown = MAX_COOLDOWN;
                 player.setDynamicProperty(config.key, cooldown);
             }
@@ -637,11 +704,23 @@ function handlePlayerSwordBeforeHurt(event) {
             isValidEntity(attacker) &&
             attacker.getDynamicProperty(SWEEP_AOE_KEY) !== true
         ) {
-            const weaponType = getHeldWeaponType(attacker);
+            const mainhand = getMainhandItem(attacker);
+            const weaponType = getWeaponType(mainhand);
             if (weaponType) {
                 const cooldown = getCurrentCooldown(attacker, weaponType);
-                const multiplier = getChargeMultiplier(weaponType, cooldown);
-                event.damage *= multiplier;
+                const step = getWeaponStep(mainhand, weaponType);
+                const multiplier = getChargeMultiplier(weaponType, cooldown, step);
+                let finalDamage = event.damage * multiplier;
+
+                if (weaponType === "axe") {
+                    const tier = getAxeTier(mainhand);
+                    if (tier) {
+                        // 只在基岩原版伤害上补基础差值 delta；锋利等附魔/药水加成保持基岩口径不缩放
+                        finalDamage = (event.damage + tier.delta) * multiplier;
+                    }
+                }
+
+                event.damage = finalDamage;
             }
         }
 
@@ -754,7 +833,7 @@ function handleSweepActivation(event) {
 
     if (damagingEntity.isFalling) return;
     if (damagingEntity.isSprinting) return;
-    if (cooldownBefore < MAX_COOLDOWN) return;
+    if (cooldownBefore < MAX_COOLDOWN * SWEEP_CHARGE_THRESHOLD) return;
 
     const token = (damagingEntity.getDynamicProperty(SWEEP_TOKEN_KEY) ?? 0) + 1;
     damagingEntity.setDynamicProperty(SWEEP_TOKEN_KEY, token);
